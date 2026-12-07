@@ -8,9 +8,24 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 publish = false
 repository = "https://github.com/baihufox3210/AstraCore"
 
 [workspace.lints.rust]
+# Allowed only in modules that need FFI or ioctls (ene_smbus, lianli_screen, nvidia_nvml,
+# lock files, signals, peer credentials), each block with a `// SAFETY:` comment. Crates
+# without such code use #![forbid(unsafe_code)].
 unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

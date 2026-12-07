@@ -190,6 +190,7 @@ impl Nvml {
             fan_speed: required!("nvmlDeviceGetFanSpeed_v2"),
             // SAFETY: optional symbols with their documented signatures.
             target_fan_speed: unsafe { symbol(library, "nvmlDeviceGetTargetFanSpeed") },
+            // SAFETY: as above.
             fan_rpm: unsafe { symbol(library, "nvmlDeviceGetFanSpeedRPM") },
         };
         // SAFETY: nvmlInit_v2 takes no arguments and may be called once per session.

@@ -259,9 +259,9 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(parent.join(name))?;
-        // SAFETY: flock takes a live descriptor and scalar flags. Closing the returned
-        // File releases this lock, including on every early error path.
+        // Closing the returned File releases this lock, including on every early error path.
         loop {
+            // SAFETY: flock takes a live descriptor and scalar flags.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
                 break;
             }

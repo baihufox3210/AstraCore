@@ -1,5 +1,6 @@
 //! Installs or removes astrad without a package manager. Previews by default;
 //! `--execute` (as root) installs files, loads modules and enables the service.
+#![forbid(unsafe_code)]
 use astracore_core::service::DEFAULT_CONFIG;
 use clap::{Parser, Subcommand};
 use std::{

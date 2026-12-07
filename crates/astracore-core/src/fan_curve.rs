@@ -136,10 +136,10 @@ impl FanCurve {
         if celsius >= last.celsius {
             return last.percent;
         }
-        let pair = points
-            .windows(2)
-            .find(|pair| celsius <= pair[1].celsius)
-            .expect("temperature is within the curve range");
+        // first < celsius < last, so some segment always contains the temperature.
+        let Some(pair) = points.windows(2).find(|pair| celsius <= pair[1].celsius) else {
+            return last.percent;
+        };
         let (low, high) = (pair[0], pair[1]);
         let fraction = (celsius - low.celsius) / (high.celsius - low.celsius);
         let duty = f64::from(low.percent) + fraction * f64::from(high.percent - low.percent);

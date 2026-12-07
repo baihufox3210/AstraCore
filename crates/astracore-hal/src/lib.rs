@@ -2,6 +2,7 @@
 //!
 //! Policies such as fan curves are written against these traits so they can be tested
 //! without hardware; concrete implementations live in `astracore-core`.
+#![forbid(unsafe_code)]
 use std::io;
 
 /// A temperature source, such as one hwmon sensor.

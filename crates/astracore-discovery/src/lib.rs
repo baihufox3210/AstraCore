@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 pub mod hid;
 pub mod hid_descriptor;
 pub mod hwmon;
