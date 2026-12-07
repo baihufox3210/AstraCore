@@ -3,8 +3,8 @@
 # Release package: builds the tagged version v$pkgver from GitHub. To release, tag the
 # commit, set pkgver, refresh the checksum with `makepkg -g` and .SRCINFO with
 # `makepkg --printsrcinfo > .SRCINFO`. packaging/arch builds the working tree instead.
-# package() relies on packaging/install-files.sh, which first ships after v0.1.0: keep the
-# PKGBUILD published on the AUR for 0.1.0 until the next tag.
+# paru reads this file from main while building the tagged source, so package() must
+# also work for tags made before packaging/install-files.sh existed.
 pkgname=astracore
 pkgver=0.1.0
 pkgrel=1
@@ -44,5 +44,16 @@ check() {
 
 package() {
     cd "$_name"
-    PKGNAME=$pkgname packaging/install-files.sh "$pkgdir" target/release
+    if [ -x packaging/install-files.sh ]; then
+        PKGNAME=$pkgname packaging/install-files.sh "$pkgdir" target/release
+        return
+    fi
+    # v0.1.0 predates install-files.sh; remove this branch after the next release.
+    install -Dm755 target/release/astra target/release/astrad target/release/astra-helper -t "$pkgdir/usr/bin/"
+    sed -e 's|@BINDIR@|/usr/bin|g' -e 's|@CONFIG@|/etc/astracore/astrad.json|g' packaging/systemd/astrad.service.in |
+        install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/astrad.service"
+    install -Dm644 packaging/systemd/astracore.sysusers "$pkgdir/usr/lib/sysusers.d/astracore.conf"
+    install -Dm644 packaging/systemd/astracore-modules.conf "$pkgdir/usr/lib/modules-load.d/astracore.conf"
+    install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+    install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
 }
