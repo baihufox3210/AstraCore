@@ -15,6 +15,9 @@ const UNIT_PATH: &str = "/etc/systemd/system/astrad.service";
 const MODULES_PATH: &str = "/etc/modules-load.d/astracore.conf";
 /// i2c-dev exposes ENE controllers; nct6775 exposes fan PWM channels.
 const MODULES: &str = include_str!("../../../packaging/systemd/astracore-modules.conf");
+const SYSUSERS_PATH: &str = "/etc/sysusers.d/astracore.conf";
+/// Declares the `astracore` group whose members may use the astrad socket.
+const SYSUSERS: &str = include_str!("../../../packaging/systemd/astracore.sysusers");
 
 #[derive(Parser)]
 #[command(
@@ -37,7 +40,7 @@ enum Command {
         #[arg(long)]
         execute: bool,
     },
-    /// Disable the service and remove the unit and module file (keeps state)
+    /// Disable the service and remove the unit, module and sysusers files (keeps state)
     Uninstall {
         #[arg(long)]
         execute: bool,
@@ -138,7 +141,13 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
             to: bin_dir.join(binary),
         });
     }
-    actions.extend([
+    actions.extend(system_actions(bin_dir));
+    Ok(actions)
+}
+
+/// Unit, module, group and service steps that follow copying the binaries.
+fn system_actions(bin_dir: &Path) -> Vec<Action> {
+    vec![
         Action::Write {
             path: UNIT_PATH.into(),
             content: render_unit(bin_dir),
@@ -146,6 +155,14 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
         Action::Write {
             path: MODULES_PATH.into(),
             content: MODULES.to_owned(),
+        },
+        Action::Write {
+            path: SYSUSERS_PATH.into(),
+            content: SYSUSERS.to_owned(),
+        },
+        Action::Run {
+            program: "systemd-sysusers",
+            args: &["astracore.conf"],
         },
         Action::Run {
             program: "modprobe",
@@ -159,8 +176,7 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
             program: "systemctl",
             args: &["enable", "--now", "astrad.service"],
         },
-    ]);
-    Ok(actions)
+    ]
 }
 
 fn uninstall_actions() -> Vec<Action> {
@@ -174,6 +190,10 @@ fn uninstall_actions() -> Vec<Action> {
         },
         Action::Remove {
             path: MODULES_PATH.into(),
+        },
+        // The group itself is kept, like the state directory; `groupdel astracore` removes it.
+        Action::Remove {
+            path: SYSUSERS_PATH.into(),
         },
         Action::Run {
             program: "systemctl",
@@ -224,5 +244,23 @@ mod tests {
         );
         assert!(unit.contains("--release-fans"));
         assert_eq!(MODULES, "i2c-dev\nnct6775\n");
+    }
+
+    #[test]
+    fn sysusers_group_is_created_before_the_service_starts() {
+        assert!(SYSUSERS.contains("g astracore"));
+        let steps: Vec<_> = system_actions(Path::new("/usr/local/bin"))
+            .iter()
+            .map(Action::describe)
+            .collect();
+        let position = |needle: &str| steps.iter().position(|step| step.contains(needle));
+        let sysusers = position("systemd-sysusers").unwrap();
+        assert!(position(SYSUSERS_PATH).unwrap() < sysusers);
+        assert!(sysusers < position("enable --now").unwrap());
+        assert!(
+            uninstall_actions()
+                .iter()
+                .any(|action| action.describe().contains(SYSUSERS_PATH))
+        );
     }
 }
