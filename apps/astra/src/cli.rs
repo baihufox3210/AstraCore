@@ -67,6 +67,16 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Print a shell completion script, e.g. `astra completions zsh > _astra`
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
+    /// Write man pages for astra and every subcommand into a directory (used by packaging)
+    #[command(hide = true)]
+    Manpages { dir: PathBuf },
+
     /// Inspect the astrad system service (boot restore, fan curves)
     Daemon {
         #[arg(long, global = true, default_value = astracore_core::service::DEFAULT_SOCKET)]

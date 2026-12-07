@@ -172,3 +172,19 @@ pub fn hid_descriptor(device_id: &str, json: bool) -> CliResult {
     }
     Ok(())
 }
+
+pub fn completions(shell: clap_complete::Shell) -> CliResult {
+    let mut command = <crate::cli::Cli as clap::CommandFactory>::command();
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "astra", &mut script);
+    // Write through io::Write so a closed pipe is an error rather than a panic.
+    std::io::Write::write_all(&mut std::io::stdout().lock(), &script)?;
+    Ok(())
+}
+
+pub fn manpages(dir: &std::path::Path) -> CliResult {
+    std::fs::create_dir_all(dir)?;
+    let command = <crate::cli::Cli as clap::CommandFactory>::command();
+    clap_mangen::generate_to(command, dir)?;
+    Ok(())
+}

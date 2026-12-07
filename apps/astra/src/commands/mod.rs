@@ -20,6 +20,8 @@ pub fn run(command: Commands) -> CliResult {
         Commands::Capabilities { json } => system::capabilities(json),
         Commands::HidDescriptor { device_id, json } => system::hid_descriptor(&device_id, json),
         Commands::Fans { action } => fans::run(action),
+        Commands::Completions { shell } => system::completions(shell),
+        Commands::Manpages { dir } => system::manpages(&dir),
         Commands::Daemon { socket, action } => daemon::run(action, &socket),
         Commands::Profile { socket, action } => profile::run(action, &socket),
         Commands::Lighting { action, config } => match action {
