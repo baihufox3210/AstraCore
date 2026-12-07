@@ -3,6 +3,8 @@ name = "astracore-backends"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 astracore-discovery = { version = "0.1.0", path = "../astracore-discovery" }

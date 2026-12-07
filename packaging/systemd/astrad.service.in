@@ -1,6 +1,6 @@
 [Unit]
 Description=AstraCore hardware daemon (lighting restore, fan curves)
-Documentation=https://github.com/baihu/AstraCore
+Documentation=https://github.com/baihufox3210/AstraCore
 After=systemd-modules-load.service local-fs.target
 
 [Service]

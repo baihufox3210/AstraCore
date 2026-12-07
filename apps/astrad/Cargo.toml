@@ -3,6 +3,8 @@ name = "astrad"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 astracore-backends = { path = "../../crates/astracore-backends" }
