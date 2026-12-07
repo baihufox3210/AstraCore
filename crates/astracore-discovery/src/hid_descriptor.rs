@@ -487,3 +487,47 @@ mod tests {
         }
     }
 }
+
+/// Property tests: the parser reads untrusted sysfs bytes and must never panic.
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    const AURA: [u8; 36] = [
+        0x06, 0x0a, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x41, 0x09, 0x82, 0x75, 0x08, 0x95, 0x3f,
+        0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, 0x09, 0x02, 0x75, 0x08, 0x95, 0x3f, 0x15, 0x00,
+        0x26, 0xff, 0x00, 0x91, 0x02, 0xc0,
+    ];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+            if let Ok(info) = parse_hid_report_descriptor(&bytes) {
+                prop_assert_eq!(info.descriptor_size_bytes, bytes.len());
+            }
+        }
+
+        #[test]
+        fn mutated_real_descriptors_never_panic(
+            edits in prop::collection::vec((0..AURA.len(), any::<u8>()), 1..8),
+            cut in 0..=AURA.len(),
+        ) {
+            let mut bytes = AURA.to_vec();
+            for (index, value) in edits {
+                bytes[index] = value;
+            }
+            bytes.truncate(cut);
+            let _ = parse_hid_report_descriptor(&bytes);
+        }
+
+        #[test]
+        fn parsing_is_deterministic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            let first = parse_hid_report_descriptor(&bytes);
+            let second = parse_hid_report_descriptor(&bytes);
+            prop_assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        }
+    }
+}

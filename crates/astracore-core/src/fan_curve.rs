@@ -663,3 +663,59 @@ mod tests {
         assert!(error.to_string().contains("not found"));
     }
 }
+
+/// Property tests: any curve that passes validation behaves sanely at every temperature.
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Valid curves: increasing temperatures, non-decreasing duty from 30 ending at 100.
+    fn valid_curve() -> impl Strategy<Value = FanCurve> {
+        (2usize..=8)
+            .prop_flat_map(|n| {
+                (
+                    prop::collection::vec(1.0f64..15.0, n),
+                    prop::collection::vec(0u8..=10, n - 1),
+                    -10.0f64..60.0,
+                )
+            })
+            .prop_map(|(steps, rises, start)| {
+                let mut celsius = start;
+                let mut percent = MIN_PERCENT;
+                let mut points = Vec::new();
+                for (index, step) in steps.iter().enumerate() {
+                    points.push(CurvePoint { celsius, percent });
+                    celsius += step;
+                    percent = (percent + rises.get(index).copied().unwrap_or(0)).min(100);
+                }
+                points.last_mut().unwrap().percent = 100;
+                FanCurve {
+                    channel: 2,
+                    sensor: SensorRef {
+                        chip: "k10temp".into(),
+                        label: "Tctl".into(),
+                    },
+                    points,
+                    hysteresis_celsius: 3.0,
+                }
+            })
+            .prop_filter("valid", |curve| curve.validate().is_ok())
+    }
+
+    proptest! {
+        #[test]
+        fn duty_stays_in_range_and_never_falls_as_it_warms(
+            curve in valid_curve(),
+            a in -30.0f64..160.0,
+            b in -30.0f64..160.0,
+        ) {
+            let (low, high) = if a <= b { (a, b) } else { (b, a) };
+            let (duty_low, duty_high) = (curve.duty_at(low), curve.duty_at(high));
+            prop_assert!((MIN_PERCENT..=100).contains(&duty_low));
+            prop_assert!(duty_low <= duty_high, "{low} °C → {duty_low}%, {high} °C → {duty_high}%");
+            let last = curve.points.last().unwrap();
+            prop_assert_eq!(curve.duty_at(last.celsius + 1.0), 100);
+        }
+    }
+}

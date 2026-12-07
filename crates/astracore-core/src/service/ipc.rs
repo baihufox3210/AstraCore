@@ -774,3 +774,54 @@ mod tests {
         assert_eq!(serde_json::to_value(&error).unwrap()["message"], "boom");
     }
 }
+
+/// Property tests: requests come from any local user and must be bounded and panic-free.
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = read_request(bytes.as_slice());
+        }
+
+        #[test]
+        fn arbitrary_json_lines_never_panic(text in "\\{\"method\":\"[a-z_]{0,20}\"[ -~]{0,200}\\}\n") {
+            let _ = read_request(text.as_bytes());
+        }
+
+        #[test]
+        fn messages_over_the_limit_are_refused(extra in 1u64..4096) {
+            let mut line = vec![b' '; (MAX_REQUEST_BYTES + extra) as usize];
+            *line.last_mut().unwrap() = b'\n';
+            let error = read_request(line.as_slice()).unwrap_err();
+            prop_assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+
+        #[test]
+        fn set_lighting_round_trips(
+            target in "[a-z0-9_-]{1,32}",
+            rgb in any::<[u8; 3]>(),
+            brightness in 0u8..=100,
+            calibrated in any::<bool>(),
+            execute in any::<bool>(),
+        ) {
+            let request = Request::SetLighting {
+                lighting_config: "/home/u/.config/astracore/lighting.json".into(),
+                target,
+                rgb,
+                brightness,
+                calibrated,
+                effect: Effect::Static,
+                execute,
+            };
+            let mut wire = Vec::new();
+            write_line(&mut wire, &request).unwrap();
+            prop_assert_eq!(read_request(wire.as_slice()).unwrap(), request);
+        }
+    }
+}
