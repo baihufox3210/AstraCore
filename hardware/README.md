@@ -6,7 +6,7 @@
   `"$schema"` validate as you type; CI validates every profile against it.
 
 A profile only adds names, pump marks and voltage labels when the DMI board name matches
-exactly. Fan control works without one (see "Any machine" in the main README), but on a
+exactly. Fan control works without one (see "Any machine" in [docs/service.md](../docs/service.md)), but on a
 board with a profile, roles come from the profile instead of the user, so **a wrong `pump`
 or `fan` mark is a safety issue**: a pump marked as a fan can be slowed to 30%.
 

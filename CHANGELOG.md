@@ -5,21 +5,44 @@ All notable changes to AstraCore are recorded here. The format follows
 [Semantic Versioning](https://semver.org/); while the version is 0.x, minor releases may
 change the CLI, the JSON output and the astrad socket protocol.
 
-To release: move the Unreleased entries under a new version heading, set `version` in
-`Cargo.toml` and `pkgver` in `packaging/aur/PKGBUILD`, commit, tag `vX.Y.Z`, then refresh
-the AUR checksum and `.SRCINFO` (see the comment at the top of that PKGBUILD).
+To release `X.Y.Z`:
+
+1. Move the Unreleased entries under a new `## [X.Y.Z] - <date>` heading and update the
+   links at the bottom.
+2. Set `version` in `Cargo.toml` (then `cargo check` to update `Cargo.lock`) and `pkgver`
+   in `packaging/aur/PKGBUILD`; reset `pkgrel` to 1.
+3. Commit, tag `vX.Y.Z`, and refresh the checksum in `packaging/aur` with `makepkg -g` and
+   `.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`; commit that too.
+4. Push the branch and the tag (`git push origin main vX.Y.Z`). `paru -Syu` then offers the
+   new version; ordinary commits do not. Once AstraCore is on the AUR, push `packaging/aur`
+   there as well.
 
 ## [Unreleased]
 
 ### Added
-- CI: formatting, clippy, tests, docs, MSRV, cargo-deny, `.SRCINFO` and systemd unit checks.
+- `astrad` speaks sd_notify: the unit is `Type=notify` with a 30 s watchdog fed by the
+  fan-curve loop, so a hung loop gets the daemon restarted and the fans released.
+- `astra board-draft` prints a board profile skeleton for this machine; board profiles have
+  a JSON Schema (`hardware/schemas/board.schema.json`) and every file in `hardware/boards/`
+  is embedded without code changes. Contribution guide in `hardware/README.md`.
 - `astra completions <shell>` for bash, zsh, fish, elvish and PowerShell, and man pages for
   every subcommand; both are installed by the packages.
 - `packaging/install-files.sh`, a distribution-neutral staging script shared by the Arch
   packages.
+- CI: formatting, clippy, tests, docs, MSRV, cargo-deny, board-profile schema, `.SRCINFO`
+  and systemd unit checks.
+- Property tests for the IPC protocol, the HID descriptor parser and fan curves, and
+  end-to-end tests of the fan-curve sysfs write path.
 
 ### Changed
+- The systemd unit is sandboxed further (`systemd-analyze security` 8.8 → 4.0) while
+  `/sys` and `/dev` stay writable.
+- Documentation moved from the README into `docs/`.
 - Minimum supported Rust version is 1.88. Release builds use fat LTO.
+
+### Fixed
+- `astra-helper install` now creates the `astracore` group through sysusers; without it,
+  installs made by the helper could not grant socket access to group members.
 
 ## [0.1.0] - 2026-11-07
 
