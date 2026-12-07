@@ -67,6 +67,9 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Print a board profile draft for this machine, to contribute to hardware/boards/
+    BoardDraft,
+
     /// Print a shell completion script, e.g. `astra completions zsh > _astra`
     Completions {
         #[arg(value_enum)]

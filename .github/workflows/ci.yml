@@ -46,6 +46,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  hardware:
+    name: Board profiles match the JSON Schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run check-jsonschema --check-metaschema hardware/schemas/board.schema.json
+      - run: pipx run check-jsonschema --schemafile hardware/schemas/board.schema.json hardware/boards/*.json
+
   packaging:
     name: Arch packaging
     runs-on: ubuntu-latest
