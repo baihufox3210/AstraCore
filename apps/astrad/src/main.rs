@@ -5,6 +5,7 @@ mod fan_detect;
 mod fan_presets;
 mod fans;
 mod lighting;
+mod notify;
 mod profile;
 mod server;
 mod signals;
@@ -104,6 +105,7 @@ fn run(args: Args) -> io::Result<()> {
         thread::spawn(move || fans::run(&daemon))
     });
     let served = server::serve(&daemon);
+    notify::stopping();
     signals::request_stop();
     for handle in [fans, restore].into_iter().flatten() {
         let _ = handle.join();

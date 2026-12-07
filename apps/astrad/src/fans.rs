@@ -1,6 +1,6 @@
 //! Fan-curve loop. Any error hands the channel back to firmware control, and an
 //! independent over-temperature guard does the same whatever the curves say.
-use crate::{daemon::Daemon, signals};
+use crate::{daemon::Daemon, notify, signals};
 use astracore_backends::fan_hwmon;
 use astracore_core::{
     fan_curve::{
@@ -116,11 +116,16 @@ pub fn run(daemon: &Daemon) {
     let mut curves = plan.curves;
     let mut guard = ThermalGuard::default();
     let mut controllers = start(daemon, &curves);
-    let interval = Duration::from_millis(daemon.config.fan_interval_ms);
+    let mut interval = Duration::from_millis(daemon.config.fan_interval_ms);
+    // Ping at least twice per watchdog period, whatever the configured fan interval.
+    if let Some(watchdog) = notify::watchdog_interval() {
+        interval = interval.min(watchdog / 2);
+    }
     let thermal_reason = format!("CPU above {THERMAL_RELEASE_CELSIUS} °C: firmware control");
     let mut paused = false;
 
     loop {
+        notify::watchdog();
         // Fan detection owns the outputs while it runs: hand every curve back to firmware,
         // say so, and wait. Curves restart from scratch afterwards.
         if daemon.probing.load(Ordering::SeqCst) {

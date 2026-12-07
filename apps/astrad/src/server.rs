@@ -1,6 +1,6 @@
 //! Unix socket server. The socket mode is the first access gate; the policy is
 //! checked again per request using the kernel-reported peer credentials.
-use crate::{daemon::Daemon, signals};
+use crate::{daemon::Daemon, notify, signals};
 use astracore_core::{
     lighting::Request as LightingRequest,
     service::{
@@ -220,6 +220,7 @@ pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
     let listener = bind(path, daemon.client_gid, daemon.config.allow_active_sessions)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {}", path.display());
+    notify::ready();
     while !signals::stopping() {
         match listener.accept() {
             Ok((stream, _)) => {

@@ -238,7 +238,9 @@ mod tests {
     #[test]
     fn unit_template_is_fully_rendered() {
         let unit = render_unit(Path::new("/usr/local/bin"));
-        assert!(!unit.contains('@'));
+        // No @PLACEHOLDER@ is left (systemd's own @syscall-sets are fine).
+        assert!(!unit.contains("@BINDIR@") && !unit.contains("@CONFIG@"));
+        assert!(unit.contains("SystemCallFilter=@system-service"));
         assert!(
             unit.contains("ExecStart=/usr/local/bin/astrad --config /etc/astracore/astrad.json")
         );

@@ -4,7 +4,11 @@ Documentation=https://github.com/baihufox3210/AstraCore
 After=systemd-modules-load.service local-fs.target
 
 [Service]
-Type=simple
+# astrad reports readiness once its socket listens, and the fan-curve loop pings the
+# watchdog: if the loop hangs, systemd kills astrad and ExecStopPost releases the fans.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
 ExecStart=@BINDIR@/astrad --config @CONFIG@
 # Runs after any exit, including crashes, so fans never stay in manual mode.
 ExecStopPost=@BINDIR@/astrad --config @CONFIG@ --release-fans
@@ -14,10 +18,30 @@ RuntimeDirectory=astracore
 RuntimeDirectoryMode=0755
 StateDirectory=astracore
 StateDirectoryMode=0700
+
+# Sandboxing. astrad runs as root because it writes hwmon/cpufreq/powercap sysfs files and
+# opens hidraw, i2c and USB device nodes, so /sys and /dev stay writable (ProtectSystem
+# keeps them so). Not used, because they would break hardware access: ProtectKernelTunables
+# (read-only /sys), PrivateDevices, DevicePolicy/DeviceAllow and ProtectClock (both turn
+# device access into an allow list). ProtectHome stays read-only, not yes: the lighting
+# configuration in ~/.config and lianli-daemon's socket in /run/user are read.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=~CAP_SYS_PTRACE CAP_SYS_BOOT CAP_SYS_TIME CAP_MKNOD CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_MODULE CAP_AUDIT_CONTROL CAP_AUDIT_WRITE CAP_LINUX_IMMUTABLE CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_SETPCAP CAP_SYSLOG CAP_WAKE_ALARM
 
 [Install]
 WantedBy=multi-user.target
