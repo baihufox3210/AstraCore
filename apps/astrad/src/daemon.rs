@@ -23,11 +23,12 @@ pub struct Daemon {
     pub config: ServiceConfig,
     pub policy: Policy,
     pub client_gid: Option<u32>,
-    /// Serializes all lighting hardware access.
+    /// Serializes lighting operations from planning through persistence.
     pub(crate) hardware: Mutex<()>,
     pub(crate) state: Mutex<State>,
     pub(crate) restore: Mutex<Vec<RestoreEntry>>,
     pub fans: Mutex<Vec<FanStatus>>,
+    pub(crate) fan_release_pending: Mutex<BTreeMap<u8, String>>,
     /// Error of the last write per lighting alias.
     pub(crate) lighting_errors: Mutex<BTreeMap<String, String>>,
     /// Cached readiness per lighting alias, so polling does not rescan devices.
@@ -86,7 +87,7 @@ pub(crate) fn read_config(path: &Path, owner: Option<u32>) -> io::Result<Config>
     }
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || owner.is_some_and(|uid| metadata.uid() != uid) {
@@ -126,6 +127,7 @@ impl Daemon {
             state: Mutex::new(state),
             restore: Mutex::new(Vec::new()),
             fans: Mutex::new(Vec::new()),
+            fan_release_pending: Mutex::new(BTreeMap::new()),
             lighting_errors: Mutex::new(BTreeMap::new()),
             availability: Mutex::new(BTreeMap::new()),
             config,
@@ -147,7 +149,7 @@ impl Daemon {
             lighting_config,
             state_file: self.config.state_file.clone(),
             restore: lock(&self.restore).clone(),
-            fans: lock(&self.fans).clone(),
+            fans: self.fan_statuses(),
             profile,
             fan: Some(self.fan_plan().1),
             profile_error: lock(&self.profile_error).clone(),

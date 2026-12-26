@@ -11,6 +11,7 @@ mod server;
 mod signals;
 
 use astracore_core::{
+    fan_map,
     service::{DEFAULT_CONFIG, DEFAULT_STATE, LEGACY_STATE, ServiceConfig, State, carry_over},
     telemetry::Sampler,
 };
@@ -28,8 +29,8 @@ use std::{
 struct Args {
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// Return every configured fan-curve channel to firmware control, then exit.
-    /// Used by systemd's ExecStopPost so a crash never leaves fans in manual mode.
+    /// Restore recorded manual fan channels to firmware control, then exit.
+    /// Used by systemd's ExecStopPost to recover after a crash.
     #[arg(long)]
     release_fans: bool,
     /// Diagnostic: ignore the built-in board profile, as on a board AstraCore does not know.
@@ -57,20 +58,19 @@ fn run(args: Args) -> io::Result<()> {
         eprintln!("state: carried over from {LEGACY_STATE}");
     }
     if args.release_fans {
-        // Every output astrad may have been driving: the configuration's, the saved presets'
-        // and every one it ever took over (its firmware mode was recorded first), each
-        // restored to the mode recorded for it, so a crash never leaves a fan at a manual
-        // duty. Outputs that were never touched are left alone.
-        let mut channels = config.fan_channels();
-        let mut recorded = std::collections::BTreeMap::new();
-        if let Ok(state) = State::load(&config.state_file) {
-            channels.extend(state.user_fan_presets.values().flatten().map(|c| c.channel));
-            channels.extend(state.firmware_enable.keys());
-            recorded = state.firmware_enable;
+        let state = State::load(&config.state_file)?;
+        if state.firmware_enable.is_empty() {
+            return Ok(());
         }
-        channels.sort_unstable();
-        channels.dedup();
-        return fans::release_all(&channels, &recorded);
+        let hardware = fan_presets::fan_hardware()?;
+        let board = astracore_discovery::discover_board().ok();
+        let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
+        if state.fan_fingerprint.as_deref() != Some(&fingerprint) {
+            eprintln!("fans: skipping emergency restore for a different hardware fingerprint");
+            return Ok(());
+        }
+        let channels: Vec<_> = state.firmware_enable.keys().copied().collect();
+        return fans::release_all(&channels, &state.firmware_enable);
     }
     // A panic in any thread must end the process so ExecStopPost releases the fans.
     let default_hook = std::panic::take_hook();

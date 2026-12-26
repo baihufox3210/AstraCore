@@ -181,19 +181,33 @@ impl Daemon {
             .collect()
     }
 
+    pub(crate) fn exclude_pumps(&self, plan: &mut FanPlan) {
+        let pumps = self.pump_pwms();
+        let count = plan.curves.len();
+        plan.curves.retain(|curve| !pumps.contains(&curve.channel));
+        if plan.curves.len() != count {
+            plan.firmware = plan.curves.is_empty();
+            plan.note =
+                Some("PWM outputs assigned to pumps stay under firmware control".to_owned());
+        }
+    }
+
     /// Recompute the fan plan of the recorded profile; true when the running curves change.
     /// The fan loop notices the new generation within one interval and restarts.
     pub(crate) fn refresh_fan_plan(&self) -> bool {
-        let plan = match self.recorded_profile() {
+        let mut plan = match self.recorded_profile() {
             Some(recorded) => match self.resolve(recorded.mode, recorded.custom.as_ref()) {
                 Ok(profile) => profile.fan,
                 Err(error) => {
                     eprintln!("fans: cannot resolve the active profile: {error}");
-                    return false;
+                    let mut fallback = FanPlan::resolve(None, &FanPresets::new(), &[]);
+                    fallback.note = Some(error.to_string());
+                    fallback
                 }
             },
             None => FanPlan::resolve(None, &self.presets(), &self.config.fan_curves),
         };
+        self.exclude_pumps(&mut plan);
         let mut current = lock(&self.fan_plan);
         if current.1 == plan {
             return false;

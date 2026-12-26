@@ -26,9 +26,10 @@ recorded fields are the requested color, brightness and calibration flag, so a
 later `lighting calibrate` applies on the next restore. The configuration must
 be a regular file owned by the requesting user, so the root daemon never reads
 files on another user's behalf. `--direct` writes hardware without the daemon,
-and that write is not recorded. At boot, targets that are not ready are retried
-every 10 seconds for 10 minutes. The screen needs this, because its
-lianli-daemon socket appears only after login. `astra daemon status` shows
+and that write is not recorded. At boot, targets other than the Lian Li screen
+are retried every 10 seconds for 10 minutes. The screen is checked every 10
+seconds while restore is enabled, including after login, USB reconnection or
+a restart of `lianli-daemon`. `astra daemon status` shows
 progress, and `astra daemon restore` reapplies the recorded lighting now.
 
 `/etc/astracore/astrad.json` is optional; a missing file means defaults:
@@ -53,11 +54,13 @@ default. Example:
 
 Curves must have at least two points with increasing temperature and
 non-decreasing duty from 30% to 100%, and must end at 100%. Duty rises
-immediately; it falls only after the temperature drops by the hysteresis. A
-missing, ambiguous or implausible sensor reading, a failed PWM write, a daemon
-stop, or a crash returns the channel to firmware control: `ExecStopPost` runs
-`astrad --release-fans`, and panics abort the process. A released curve stays
-off until the daemon restarts. Restart the service after editing the file.
+immediately; it falls only after the temperature drops by the hysteresis.
+A missing, ambiguous or implausible sensor reading, a failed PWM write, or
+daemon shutdown triggers a return to firmware control. If the handoff fails,
+astrad reports `release_pending` and retries while running. Fan detection and
+new curve takeovers wait for the pending handoffs. After a crash, systemd runs
+`astrad --release-fans`. A curve released after a write error stays off until the
+plan changes or the daemon restarts. Restart the service after editing the file.
 
 **Watchdog.** The unit is `Type=notify` with `WatchdogSec=30`: astrad reports ready once
 its socket listens, and the fan-curve loop pings systemd on every iteration. If the loop
@@ -124,10 +127,10 @@ handed back to firmware; the curves resume once the temperature is at or below 8
 `fans presets` and the IPC `get_fans` report `thermal_hold`. A saved curve cannot turn
 the guard off.
 
-A rejected preset changes nothing. `--release-fans` (run by `ExecStopPost` after any exit
-or crash) releases the outputs of the configuration, of every saved preset and of every
-output astrad ever took over, each to the firmware mode recorded for it, so a crash cannot
-leave a fan at a manual duty. Outputs that were never touched are left alone.
+A rejected preset changes nothing. After exit or crash, `ExecStopPost` runs
+`astrad --release-fans`. On matching hardware it restores recorded channels
+that are still in manual mode. AstraCore saves the observed firmware mode before
+it takes control.
 
 ## Any machine: detection, roles, permanence and reset
 

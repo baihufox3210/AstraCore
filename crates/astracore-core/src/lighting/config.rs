@@ -27,7 +27,7 @@ pub struct Target {
     pub white_balance: Rgb,
     pub device: Device,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Device {
     AuraArgb {

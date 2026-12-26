@@ -1,7 +1,7 @@
 //! CPU profile commands. Profiles are applied and recorded only by astrad.
 use crate::{
     cli::{ProfileAction, ProfileSetArgs},
-    output::{CliResult, print_json},
+    output::{CliResult, print_json, write_json},
 };
 use astracore_core::{
     cpu_profile::{Custom, FanPlan, Mode, Profile},
@@ -305,6 +305,45 @@ fn status(socket: &Path, json: bool) -> CliResult {
     Ok(())
 }
 
+fn render_profile_result(
+    out: &mut impl std::io::Write,
+    result: &ProfileResult,
+    json: bool,
+) -> CliResult {
+    if json {
+        write_json(out, serde_json::to_value(result)?)?;
+    } else {
+        writeln!(
+            out,
+            "{}: {}",
+            result.profile.mode,
+            describe_profile(&result.profile)
+        )?;
+        if !result.executed {
+            writeln!(
+                out,
+                "Preview only (via astrad); add --execute to apply and keep across reboots"
+            )?;
+            return Ok(());
+        }
+        if let Some(cpu) = &result.cpu {
+            writeln!(out, "Applied: {}", describe_cpu(cpu))?;
+        }
+        if result.persist_error.is_none() {
+            writeln!(out, "Recorded by astrad; restored at boot")?;
+        }
+    }
+    if result.executed
+        && let Some(error) = &result.persist_error
+    {
+        return Err(std::io::Error::other(format!(
+            "applied, but not recorded for boot restore: {error}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn set(socket: &Path, args: &ProfileSetArgs) -> CliResult {
     let stored = if args.mode == Mode::Custom {
         ipc::call::<ProfileReport>(socket, &Request::GetProfiles)?.custom
@@ -317,26 +356,7 @@ fn set(socket: &Path, args: &ProfileSetArgs) -> CliResult {
         execute: args.execute,
     };
     let result: ProfileResult = ipc::call(socket, &request)?;
-    if args.json {
-        return print_json(serde_json::to_value(&result)?);
-    }
-    println!(
-        "{}: {}",
-        result.profile.mode,
-        describe_profile(&result.profile)
-    );
-    if !result.executed {
-        println!("Preview only (via astrad); add --execute to apply and keep across reboots");
-        return Ok(());
-    }
-    if let Some(cpu) = &result.cpu {
-        println!("Applied: {}", describe_cpu(cpu));
-    }
-    match &result.persist_error {
-        Some(error) => eprintln!("warning: applied, but not recorded for boot restore: {error}"),
-        None => println!("Recorded by astrad; restored at boot"),
-    }
-    Ok(())
+    render_profile_result(&mut std::io::stdout().lock(), &result, args.json)
 }
 
 pub fn run(action: ProfileAction, socket: &Path) -> CliResult {
@@ -388,5 +408,45 @@ mod tests {
         let mut builtin = args(Mode::Performance);
         builtin.boost = Some(false);
         assert!(custom_from(&builtin, None).is_err());
+    }
+
+    #[test]
+    fn profile_persist_error_fails_in_text_and_json_modes() {
+        let result = ProfileResult {
+            executed: true,
+            profile: Profile {
+                mode: Mode::Balanced,
+                cpu: Custom::default().settings(),
+                fan: FanPlan {
+                    requested: None,
+                    preset: None,
+                    firmware: true,
+                    note: None,
+                    curves: Vec::new(),
+                },
+            },
+            cpu: Some(CpuSummary {
+                supported: true,
+                reason: None,
+                governor: Some("powersave".into()),
+                epp: Some("balance_performance".into()),
+                boost: Some(true),
+            }),
+            persist_error: Some("read-only state".into()),
+        };
+
+        let mut text_out = Vec::new();
+        let err = render_profile_result(&mut text_out, &result, false).unwrap_err();
+        let stdout = String::from_utf8(text_out).unwrap();
+        assert!(!stdout.contains("Recorded by astrad"), "stdout: {stdout}");
+        assert!(err.to_string().contains("not recorded for boot restore"));
+        assert!(err.to_string().contains("read-only state"));
+
+        let mut json_out = Vec::new();
+        let err = render_profile_result(&mut json_out, &result, true).unwrap_err();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["persist_error"], "read-only state");
+        assert!(err.to_string().contains("read-only state"));
     }
 }

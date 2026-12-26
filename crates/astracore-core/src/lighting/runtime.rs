@@ -155,7 +155,13 @@ pub fn resolve(device: &Device) -> io::Result<Endpoint> {
 
 /// Write `rgb` with `effect`. Planning has already checked that the backend supports the
 /// effect; backends without effects only ever receive Static.
-pub fn apply(device: &Device, endpoint: &Endpoint, rgb: Rgb, effect: Effect) -> io::Result<()> {
+pub fn apply(
+    device: &Device,
+    endpoint: &Endpoint,
+    rgb: Rgb,
+    effect: Effect,
+    brightness: u8,
+) -> io::Result<()> {
     let root = Path::new(sysfs::HID);
     match (device, endpoint) {
         (Device::AuraArgb { headers, .. }, Endpoint::Hid(hid)) => {
@@ -195,7 +201,7 @@ pub fn apply(device: &Device, endpoint: &Endpoint, rgb: Rgb, effect: Effect) -> 
             let mode = effect
                 .screen_mode()
                 .ok_or_else(|| invalid(format!("the screen has no {effect} effect")))?;
-            lianli_ipc::set_effect(daemon_socket, usb_id, mode, rgb)
+            lianli_ipc::set_effect_brightness(daemon_socket, usb_id, mode, rgb, brightness)
         }
         _ => Err(invalid("resolved backend mismatch")),
     }

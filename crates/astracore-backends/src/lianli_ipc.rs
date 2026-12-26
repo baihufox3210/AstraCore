@@ -95,20 +95,25 @@ pub const MODES: [&str; 5] = ["Static", "Breathing", "RainbowMorph", "Rainbow", 
 
 /// One color for modes that take colors, none for those that make their own; speed and
 /// direction are left to the daemon's defaults.
-fn effect_request(device_id: &str, mode: &str, rgb: Rgb, colors: u64) -> Value {
+fn effect_request(device_id: &str, mode: &str, rgb: Rgb, colors: u64, percent: u8) -> Value {
+    let brightness = if colors == 0 {
+        (u16::from(percent) * 4).div_ceil(100)
+    } else {
+        4
+    };
     let colors: Vec<Rgb> = if colors == 0 { Vec::new() } else { vec![rgb] };
-    json!({"method":"SetRgbEffect","params":{"device_id":device_id,"zone":0,"effect":{"mode":mode,"colors":colors,"brightness":4}}})
+    json!({"method":"SetRgbEffect","params":{"device_id":device_id,"zone":0,"effect":{"mode":mode,"colors":colors,"brightness":brightness}}})
 }
 
 #[cfg(test)]
 fn static_request(device_id: &str, rgb: Rgb) -> Value {
-    effect_request(device_id, "Static", rgb, 1)
+    effect_request(device_id, "Static", rgb, 1, 100)
 }
 
 // This adapter implements the published 1.2.4 IPC schema, not arbitrary future versions.
 const SUPPORTED_DAEMON_VERSION: &str = "1.2.4";
 
-fn guarded_request(identity: &Value, inner: Value) -> io::Result<Value> {
+fn instance_id(identity: &Value) -> io::Result<&str> {
     if identity.get("version").and_then(Value::as_str) != Some(SUPPORTED_DAEMON_VERSION)
         || identity.get("protocol_version").and_then(Value::as_u64) != Some(1)
         || !identity
@@ -124,11 +129,15 @@ fn guarded_request(identity: &Value, inner: Value) -> io::Result<Value> {
             "this IPC adapter supports lianli-daemon 1.2.4 protocol 1 with guarded_writes only",
         ));
     }
-    let instance = identity
+    identity
         .get("instance_id")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 256)
-        .ok_or_else(|| invalid("missing or invalid daemon instance identity"))?;
+        .ok_or_else(|| invalid("missing or invalid daemon instance identity"))
+}
+
+fn guarded_request(identity: &Value, inner: Value) -> io::Result<Value> {
+    let instance = instance_id(identity)?;
     Ok(
         json!({"method":"Guarded","params":{"guard":{"client_version":SUPPORTED_DAEMON_VERSION,"protocol_version":1,"instance_id":instance},"request":inner}}),
     )
@@ -141,15 +150,44 @@ pub fn set_static(socket: &Path, usb_id: &str, rgb: Rgb) -> io::Result<()> {
 
 /// One of [`MODES`] with `rgb` (ignored by the modes that make their own colors).
 pub fn set_effect(socket: &Path, usb_id: &str, mode: &str, rgb: Rgb) -> io::Result<()> {
-    if !MODES.contains(&mode) {
-        return Err(invalid(format!("unsupported screen effect mode {mode}")));
-    }
+    set_effect_brightness(socket, usb_id, mode, rgb, 100)
+}
+
+fn screen_id(usb_id: &str) -> String {
     let id = crate::lianli_screen::DEVICE;
-    let device_id = format!("hid:{:04x}:{:04x}:{usb_id}", id.vendor, id.product);
+    format!("hid:{:04x}:{:04x}:{usb_id}", id.vendor, id.product)
+}
+
+/// Read-only readiness check. The instance changes on daemon restart.
+pub fn ready_instance(socket: &Path, usb_id: &str) -> io::Result<String> {
+    let identity = request(socket, &json!({"method":"GetDaemonInfo"}))?;
+    let instance = instance_id(&identity)?;
+    let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}))?;
+    validate_target(&capabilities, &screen_id(usb_id), "Static")?;
+    Ok(instance.to_owned())
+}
+
+/// For modes that use RGB, the caller already scaled the color to the requested brightness.
+pub fn set_effect_brightness(
+    socket: &Path,
+    usb_id: &str,
+    mode: &str,
+    rgb: Rgb,
+    percent: u8,
+) -> io::Result<()> {
+    if !MODES.contains(&mode) || percent > 100 {
+        return Err(invalid(format!(
+            "unsupported screen effect or brightness: {mode} at {percent}%"
+        )));
+    }
+    let device_id = screen_id(usb_id);
     let identity = request(socket, &json!({"method":"GetDaemonInfo"}))?;
     let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}))?;
     let colors = validate_target(&capabilities, &device_id, mode)?;
-    let guarded = guarded_request(&identity, effect_request(&device_id, mode, rgb, colors))?;
+    let guarded = guarded_request(
+        &identity,
+        effect_request(&device_id, mode, rgb, colors, percent),
+    )?;
     request(socket, &guarded)?;
     Ok(())
 }
@@ -180,6 +218,58 @@ mod tests {
         assert!(read_response(vec![b' '; MAX_RESPONSE_BYTES as usize + 1].as_slice()).is_err());
     }
     #[test]
+    fn readiness_requires_the_ring_and_returns_the_daemon_instance() {
+        use std::os::unix::net::UnixListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("astracore-lianli-ready-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for capabilities in [
+                json!([]),
+                json!([{
+                    "device_id":"hid:0416:8050:6-9.3",
+                    "render_profile":{"family":"UniversalScreen"},
+                    "zones":[{"led_count":60}],
+                    "supported_modes":["Static"]
+                }]),
+            ] {
+                for (method, data) in [
+                    (
+                        "GetDaemonInfo",
+                        json!({
+                            "version":"1.2.4", "protocol_version":1,
+                            "instance_id":"test-instance", "capabilities":["guarded_writes"]
+                        }),
+                    ),
+                    ("GetRgbCapabilities", capabilities),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&line).unwrap()["method"],
+                        method
+                    );
+                    writeln!(stream, "{}", json!({"status":"ok", "data":data})).unwrap();
+                }
+            }
+        });
+        let missing = ready_instance(&socket, "6-9.3").unwrap_err();
+        let detected = ready_instance(&socket, "6-9.3").unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(missing.to_string().contains("not listed"));
+        assert_eq!(detected, "test-instance");
+    }
+
+    #[test]
     fn validates_exact_device_family_count_and_static_mode() {
         let id = "hid:0416:8050:6-9.3";
         let mut devices = json!([{"device_id":id,"render_profile":{"family":"UniversalScreen"},"zones":[{"led_count":60}],"supported_modes":["Static","Rainbow"],"effect_parameters":[{"mode":"Static","max_colors":1},{"mode":"Rainbow","max_colors":0}]}]);
@@ -195,10 +285,18 @@ mod tests {
     }
     #[test]
     fn effect_requests_send_colors_only_to_modes_that_take_them() {
-        let rainbow = effect_request("x", "Rainbow", [1, 2, 3], 0);
+        let rainbow = effect_request("x", "Rainbow", [1, 2, 3], 0, 25);
         assert_eq!(rainbow["params"]["effect"]["mode"], "Rainbow");
         assert_eq!(rainbow["params"]["effect"]["colors"], json!([]));
-        let breathing = effect_request("x", "Breathing", [1, 2, 3], 1);
+        assert_eq!(rainbow["params"]["effect"]["brightness"], 1);
+        for mode in ["Rainbow", "RainbowMorph", "Twinkle"] {
+            let dark = effect_request("x", mode, [1, 2, 3], 0, 0);
+            let full = effect_request("x", mode, [1, 2, 3], 0, 100);
+            assert_eq!(dark["params"]["effect"]["brightness"], 0);
+            assert_eq!(full["params"]["effect"]["brightness"], 4);
+        }
+        let breathing = effect_request("x", "Breathing", [1, 2, 3], 1, 25);
+        assert_eq!(breathing["params"]["effect"]["brightness"], 4);
         assert_eq!(breathing["params"]["effect"]["colors"], json!([[1, 2, 3]]));
         assert!(
             breathing["params"]["effect"].get("speed").is_none(),

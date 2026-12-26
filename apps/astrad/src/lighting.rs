@@ -11,6 +11,7 @@ use astracore_core::{
     },
 };
 use std::{
+    collections::BTreeMap,
     io,
     path::PathBuf,
     time::{Duration, Instant},
@@ -25,6 +26,8 @@ const AVAILABILITY_TTL: Duration = Duration::from_secs(10);
 
 /// One alias and the settings it should show.
 type Job = (String, LightingState);
+/// The manifest, USB attachment and daemon process must all match.
+type ScreenConnections = BTreeMap<String, (PathBuf, PathBuf, String)>;
 
 /// What `alias` can show of `desired`: Sync settings reach every following target, and one
 /// whose controller lacks the effect shows the color statically instead of failing (so an
@@ -60,9 +63,8 @@ fn aliases(config: &Config) -> Vec<&str> {
 
 impl Daemon {
     /// Plan every job separately, so one unresolvable target does not block the others,
-    /// then (with `execute`) write the planned ones. All planning happens before any write.
+    /// then (with `execute`) write the planned ones. The caller holds the lighting lock.
     fn run_jobs(&self, config: &Config, jobs: &[Job], execute: bool) -> Vec<TargetResult> {
-        let _hardware = lock(&self.hardware);
         let plans: Vec<_> = jobs
             .iter()
             .map(|(alias, desired)| {
@@ -99,6 +101,13 @@ impl Daemon {
             self.note_results(&results);
         }
         results
+    }
+
+    fn clear_old_lighting_diagnostics(&self, path: &std::path::Path, execute: bool) {
+        if execute && lock(&self.state).lighting_config.as_deref() != Some(path) {
+            lock(&self.lighting_errors).clear();
+            lock(&self.availability).clear();
+        }
     }
 
     /// Remember per-target write errors, and refresh readiness after a write.
@@ -148,6 +157,7 @@ impl Daemon {
         request: &Request,
         execute: bool,
     ) -> io::Result<LightingResult> {
+        let _hardware = lock(&self.hardware);
         let owner = owner(caller);
         let config = read_config(&lighting_config, owner)?;
         let desired = LightingState::from(request);
@@ -176,6 +186,7 @@ impl Daemon {
             .iter()
             .map(|alias| ((*alias).to_owned(), desired))
             .collect();
+        self.clear_old_lighting_diagnostics(&lighting_config, execute);
         let targets = self.run_jobs(&config, &jobs, execute);
         let mut state = lock(&self.state);
         if !execute {
@@ -216,15 +227,19 @@ impl Daemon {
         desired: LightingState,
         execute: bool,
     ) -> io::Result<LightingResult> {
+        let _hardware = lock(&self.hardware);
         let owner = owner(caller);
         let config = read_config(&lighting_config, owner)?;
         check_brightness(&desired)?;
         // Targets with settings of their own (custom) keep them; see `State::record_sync`.
-        let followers = lock(&self.state).sync_followers(aliases(&config));
+        let mut next = lock(&self.state).clone();
+        next.bind_lighting_config(lighting_config.clone(), owner);
+        let followers = next.sync_followers(aliases(&config));
         let jobs: Vec<Job> = followers
             .into_iter()
             .map(|alias| (alias, desired))
             .collect();
+        self.clear_old_lighting_diagnostics(&lighting_config, execute);
         let targets = self.run_jobs(&config, &jobs, execute);
         let mut state = lock(&self.state);
         if !execute {
@@ -253,6 +268,7 @@ impl Daemon {
         mode: LightingMode,
         execute: bool,
     ) -> io::Result<LightingResult> {
+        let _hardware = lock(&self.hardware);
         let owner = owner(caller);
         let config = read_config(&lighting_config, owner)?;
         let transition = |state: &mut State| {
@@ -268,6 +284,7 @@ impl Daemon {
                     .map(|desired| (alias.to_owned(), desired))
             })
             .collect();
+        self.clear_old_lighting_diagnostics(&lighting_config, execute);
         let targets = self.run_jobs(&config, &jobs, execute);
         if !execute {
             return Ok(LightingResult {
@@ -277,8 +294,6 @@ impl Daemon {
                 mode,
             });
         }
-        // Apply the same transition to the current state rather than overwriting it with
-        // the earlier snapshot, so concurrent changes are kept.
         let mut state = lock(&self.state);
         transition(&mut state)?;
         Ok(LightingResult {
@@ -299,6 +314,7 @@ impl Daemon {
         source: LightingSource,
         execute: bool,
     ) -> io::Result<LightingResult> {
+        let _hardware = lock(&self.hardware);
         let owner = owner(caller);
         let config = read_config(&lighting_config, owner)?;
         if !config.targets.contains_key(target) {
@@ -322,6 +338,7 @@ impl Daemon {
                     .then(|| (alias.to_owned(), desired))
             })
             .collect();
+        self.clear_old_lighting_diagnostics(&lighting_config, execute);
         let targets = self.run_jobs(&config, &jobs, execute);
         if !execute {
             return Ok(LightingResult {
@@ -347,6 +364,7 @@ impl Daemon {
         lighting_config: PathBuf,
         caller: u32,
     ) -> io::Result<LightingReport> {
+        let _hardware = lock(&self.hardware);
         let config = read_config(&lighting_config, owner(caller))?;
         let state = lock(&self.state).clone();
         let recorded = state.lighting_config.as_ref() == Some(&lighting_config);
@@ -358,7 +376,11 @@ impl Daemon {
                 let individual = recorded
                     .then(|| state.lighting.get(alias).copied())
                     .flatten();
-                let source = state.source(alias);
+                let source = if recorded {
+                    state.source(alias)
+                } else {
+                    LightingSource::Custom
+                };
                 let applied = match source {
                     LightingSource::Custom => individual,
                     LightingSource::Sync => state.sync,
@@ -371,15 +393,23 @@ impl Daemon {
                     effects: info::effects(&target.device),
                     source,
                     individual,
-                    applied,
-                    availability: self.availability(alias, &target.device),
-                    last_error: errors.get(alias).cloned(),
+                    applied: applied.map(|desired| fit(&config, alias, desired)),
+                    availability: if recorded {
+                        self.availability(alias, &target.device)
+                    } else {
+                        info::availability(&target.device)
+                    },
+                    last_error: if recorded {
+                        errors.get(alias).cloned()
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();
         Ok(LightingReport {
             mode: state.lighting_mode,
-            sync: state.sync,
+            sync: if recorded { state.sync } else { None },
             lighting_config,
             recorded,
             targets,
@@ -404,6 +434,7 @@ impl Daemon {
 
     /// Reapply one alias from the latest recorded state of the current mode.
     fn restore_one(&self, alias: &str) -> io::Result<()> {
+        let _hardware = lock(&self.hardware);
         let (path, owner, desired) = {
             let state = lock(&self.state);
             (
@@ -446,7 +477,119 @@ impl Daemon {
 
     /// Boot restore: retry targets that are not ready yet, within a bounded window.
     pub fn restore_at_startup(&self) {
-        let aliases = self.restore_aliases();
+        let mut applied = BTreeMap::new();
+        self.restore_boot_targets(&mut applied);
+        while !signals::stopping() {
+            self.reconcile_screens(&mut applied);
+            if !signals::sleep(RESTORE_RETRY) {
+                break;
+            }
+        }
+    }
+
+    fn reconcile_screens(&self, applied: &mut ScreenConnections) {
+        let state = lock(&self.state).clone();
+        let Some(path) = &state.lighting_config else {
+            applied.clear();
+            return;
+        };
+        let Ok(config) = read_config(path, state.config_owner) else {
+            applied.clear();
+            return;
+        };
+        let mut ready = BTreeMap::new();
+        for (alias, target) in &config.targets {
+            if signals::stopping() {
+                break;
+            }
+            if !matches!(target.device, lighting::Device::Screen { .. }) {
+                continue;
+            }
+            if state.desired(alias).is_none() {
+                continue;
+            }
+            let connection = info::screen_connection(&target.device);
+            let _hardware = lock(&self.hardware);
+            let desired = {
+                let latest = lock(&self.state);
+                if latest.lighting_config.as_ref() != Some(path)
+                    || latest.config_owner != state.config_owner
+                {
+                    break;
+                }
+                latest.desired(alias)
+            };
+            let Some(desired) = desired else { continue };
+            let Ok(latest_config) = read_config(path, state.config_owner) else {
+                break;
+            };
+            if latest_config
+                .targets
+                .get(alias)
+                .is_none_or(|latest| latest.device != target.device)
+            {
+                continue;
+            }
+            let result = match connection {
+                Ok((node, instance)) => {
+                    let device_key = (path.clone(), node, instance);
+                    if applied.get(alias) == Some(&device_key)
+                        && !lock(&self.lighting_errors).contains_key(alias)
+                    {
+                        ready.insert(alias.clone(), device_key);
+                        continue;
+                    }
+                    let mut results =
+                        self.run_jobs(&latest_config, &[(alias.clone(), desired)], true);
+                    let error = results.pop().and_then(|result| result.error);
+                    if error.is_none() {
+                        ready.insert(alias.clone(), device_key);
+                    }
+                    error
+                }
+                Err(error) => {
+                    lock(&self.availability).insert(
+                        alias.clone(),
+                        (
+                            Instant::now(),
+                            Availability::NotReady {
+                                reason: error.to_string(),
+                            },
+                        ),
+                    );
+                    Some(error.to_string())
+                }
+            };
+            let mut entries = lock(&self.restore);
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.alias == *alias) {
+                entry.applied = result.is_none();
+                entry.attempts = entry.attempts.saturating_add(1);
+                entry.last_error = result;
+            } else {
+                entries.push(RestoreEntry {
+                    alias: alias.clone(),
+                    applied: result.is_none(),
+                    attempts: 1,
+                    last_error: result,
+                });
+            }
+        }
+        *applied = ready;
+    }
+
+    fn restore_boot_targets(&self, applied: &mut ScreenConnections) {
+        let mut aliases = self.restore_aliases();
+        let state = lock(&self.state).clone();
+        if let Some(path) = &state.lighting_config
+            && let Ok(config) = read_config(path, state.config_owner)
+        {
+            aliases.retain(|alias| {
+                !matches!(
+                    config.targets.get(alias).map(|target| &target.device),
+                    Some(lighting::Device::Screen { .. })
+                )
+            });
+        }
         if aliases.is_empty() {
             eprintln!("restore: no recorded lighting state");
             return;
@@ -463,9 +606,10 @@ impl Daemon {
             .collect();
         let deadline = Instant::now() + RESTORE_WINDOW;
         loop {
+            self.reconcile_screens(applied);
             let pending: Vec<_> = lock(&self.restore)
                 .iter()
-                .filter(|entry| !entry.applied)
+                .filter(|entry| !entry.applied && aliases.contains(&entry.alias))
                 .map(|entry| entry.alias.clone())
                 .collect();
             if pending.is_empty() {
@@ -488,7 +632,10 @@ impl Daemon {
                 }
             }
             if Instant::now() >= deadline {
-                for entry in lock(&self.restore).iter().filter(|entry| !entry.applied) {
+                for entry in lock(&self.restore)
+                    .iter()
+                    .filter(|entry| !entry.applied && aliases.contains(&entry.alias))
+                {
                     eprintln!(
                         "restore: giving up on {}: {}",
                         entry.alias,

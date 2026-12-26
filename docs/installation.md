@@ -86,6 +86,28 @@ package must then, on installation, run `systemd-sysusers astracore.conf`, load 
 (`modprobe -a i2c-dev nct6775`) and enable `astrad.service`; on removal, disable it. See
 `packaging/aur/astracore.install` for the scriptlets the Arch package uses.
 
+## First use
+
+Read-only commands (`astra info`, `astra sensors`, `astra devices`) work immediately
+after installation. If you are upgrading from `asusio`, `astrad` carries over
+`/var/lib/asusio/state.json` on first start and `astra` copies
+`~/.config/asusio/lighting.json` the first time it needs it.
+
+On a new machine, managed lighting commands (`astra lighting set`, `sync`, `mode`,
+`source`, `status`, `targets`, `calibrate`) require a host-local manifest at
+`~/.config/astracore/lighting.json` (or `$XDG_CONFIG_HOME/astracore/lighting.json`):
+
+```bash
+astra lighting list                         # inspect USB/HID interfaces (also: i2c-list)
+astra lighting setup --from /path/to/local-manifest.json # validate, bind to this host and install
+astra lighting set all 80C0FF --execute     # as your user; restored at every boot
+```
+
+Prepare a schema-1 JSON manifest with `targets` and no `host_fingerprint` as described
+in [lighting.md](lighting.md). Use `astra lighting --config <path> ...` if the manifest
+lives elsewhere (required under `sudo`), and `--socket <path>` to target a non-default
+`astrad` socket without falling back to direct writes.
+
 ## Releasing
 
 The release procedure is at the top of [CHANGELOG.md](../CHANGELOG.md).

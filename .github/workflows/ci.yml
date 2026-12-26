@@ -68,10 +68,19 @@ jobs:
           su builder -c 'makepkg --printsrcinfo' > /tmp/SRCINFO
           diff -u .SRCINFO /tmp/SRCINFO
       - name: systemd unit is valid
+        shell: bash
         run: |
           pacman -Sy --noconfirm --needed systemd >/dev/null
-          sed -e 's|@BINDIR@|/usr/bin|g' -e 's|@CONFIG@|/etc/astracore/astrad.json|g' \
-            packaging/systemd/astrad.service.in > /tmp/astrad.service
-          # The binary does not exist here; only syntax and directive names are checked.
-          systemd-analyze verify --man=no /tmp/astrad.service 2>&1 | grep -v 'is not executable' | tee /tmp/verify.log
-          ! grep -qi 'unknown' /tmp/verify.log
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir"' EXIT
+          # Use an executable stub to verify the unit without installing the daemon.
+          mkdir "$verify_dir/bin"
+          printf '#!/bin/sh\n' > "$verify_dir/bin/astrad"
+          chmod 755 "$verify_dir/bin/astrad"
+          sed -e "s|@BINDIR@|$verify_dir/bin|g" -e 's|@CONFIG@|/etc/astracore/astrad.json|g' \
+            packaging/systemd/astrad.service.in > "$verify_dir/astrad.service"
+          if grep -E '@[A-Z_]+@' "$verify_dir/astrad.service"; then
+            echo "Unexpanded template placeholder in astrad.service" >&2
+            exit 1
+          fi
+          systemd-analyze verify --recursive-errors=one --man=no "$verify_dir/astrad.service"

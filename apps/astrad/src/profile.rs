@@ -12,7 +12,10 @@ use std::{io, path::Path};
 
 impl Daemon {
     pub(crate) fn resolve(&self, mode: Mode, custom: Option<&Custom>) -> io::Result<Profile> {
-        cpu_profile::resolve(mode, custom, &self.presets(), &self.config.fan_curves)
+        let mut profile =
+            cpu_profile::resolve(mode, custom, &self.presets(), &self.config.fan_curves)?;
+        self.exclude_pumps(&mut profile.fan);
+        Ok(profile)
     }
 
     pub(crate) fn recorded_profile(&self) -> Option<ProfileState> {
@@ -51,7 +54,6 @@ impl Daemon {
         profile: &Profile,
         custom: Option<Custom>,
     ) -> io::Result<ProfileResult> {
-        let _cpu = lock(&self.cpu);
         let applied = match cpu_pstate::apply(Path::new(sysfs::CPU), &profile.cpu) {
             Ok(state) => state,
             Err(error) => {
@@ -98,6 +100,7 @@ impl Daemon {
                 "custom settings can only be given with the custom profile",
             ));
         }
+        let _cpu = lock(&self.cpu);
         let stored = self.recorded_profile().and_then(|p| p.custom);
         let profile = self.resolve(mode, custom.as_ref().or(stored.as_ref()))?;
         if !execute {

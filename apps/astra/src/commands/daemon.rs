@@ -1,5 +1,4 @@
 //! Client commands for the astrad system service.
-use super::lighting::{print_planned, report_outcomes};
 use crate::{
     cli::{DaemonAction, LightArgs, SetArgs, SyncArgs},
     output::{CliResult, print_json},
@@ -19,6 +18,7 @@ use std::path::{Path, PathBuf};
 /// The daemon reads the configuration on the caller's behalf, so it needs a real path.
 fn config_path(lighting_config: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(lighting_config)
+        .map_err(|error| super::lighting::missing_config_error(lighting_config, error))
 }
 
 fn mode_name(mode: LightingMode) -> &'static str {
@@ -28,35 +28,96 @@ fn mode_name(mode: LightingMode) -> &'static str {
     }
 }
 
+fn write_target_outcomes(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    targets: &[TargetResult],
+) -> CliResult {
+    let mut failed = 0;
+    for target in targets {
+        match &target.error {
+            None => writeln!(
+                out,
+                "{}: command completed (physical rendering is not measured)",
+                target.alias
+            )?,
+            Some(error) => {
+                failed += 1;
+                writeln!(err, "{}: {error}", target.alias)?;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(std::io::Error::other(format!(
+            "{failed} target(s) failed; other targets may already be updated"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Print planned outputs, then (when executed) per-target outcomes and recording.
-fn print_result(result: &LightingResult, light: Option<&LightArgs>) -> CliResult {
+fn render_result(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    result: &LightingResult,
+    light: Option<&LightArgs>,
+) -> CliResult {
     for target in &result.targets {
         match light {
-            Some(light) => print_planned(&target.alias, light, target.output),
-            None => println!("{}: output {}", target.alias, hex(target.output)),
+            Some(light) => writeln!(
+                out,
+                "{}: requested {} {} -> output {} (brightness {}%)",
+                target.alias,
+                light.effect,
+                hex(light.color),
+                hex(target.output),
+                light.brightness
+            )?,
+            None => writeln!(out, "{}: output {}", target.alias, hex(target.output))?,
         }
         if !result.executed
             && let Some(error) = &target.error
         {
-            println!("  not ready: {error}");
+            writeln!(out, "  not ready: {error}")?;
         }
     }
     if !result.executed {
-        println!(
+        writeln!(
+            out,
             "Preview only (via astrad, mode {}); add --execute to apply and keep across reboots",
             mode_name(result.mode)
-        );
+        )?;
         return Ok(());
     }
+    let target_result = write_target_outcomes(out, err, &result.targets);
     if let Some(error) = &result.persist_error {
-        eprintln!("warning: applied, but not recorded for boot restore: {error}");
+        let persist_message = format!(
+            "not recorded for boot restore (mode {}): {error}",
+            mode_name(result.mode)
+        );
+        return match target_result {
+            Ok(()) => Err(std::io::Error::other(persist_message).into()),
+            Err(target_error) => {
+                Err(std::io::Error::other(format!("{target_error}; {persist_message}")).into())
+            }
+        };
     }
-    report(&result.targets)?;
-    println!(
-        "Recorded by astrad (mode {}); restored at boot",
+    writeln!(
+        out,
+        "Saved lighting settings for boot restore (mode {})",
         mode_name(result.mode)
-    );
-    Ok(())
+    )?;
+    target_result
+}
+
+fn print_result(result: &LightingResult, light: Option<&LightArgs>) -> CliResult {
+    render_result(
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+        result,
+        light,
+    )
 }
 
 /// `lighting set` through the daemon: no sudo needed, and executed requests are
@@ -244,6 +305,9 @@ pub fn run(action: DaemonAction, socket: &Path) -> CliResult {
                     FanState::Active { celsius, percent } => {
                         format!("{celsius:.1} °C -> {percent}%")
                     }
+                    FanState::ReleasePending { reason } => {
+                        format!("firmware restore pending ({reason})")
+                    }
                     FanState::Released { reason } => format!("firmware control ({reason})"),
                 };
                 println!("  pwm{} [{}]: {state}", fan.channel, fan.sensor);
@@ -264,9 +328,73 @@ pub fn run(action: DaemonAction, socket: &Path) -> CliResult {
 }
 
 fn report(targets: &[TargetResult]) -> CliResult {
-    report_outcomes(
-        targets
-            .iter()
-            .map(|target| (target.alias.as_str(), target.error.clone())),
+    write_target_outcomes(
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+        targets,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lighting_persist_error_fails_without_recorded_message() {
+        let result = LightingResult {
+            executed: true,
+            targets: vec![TargetResult {
+                alias: "gpu".into(),
+                output: [0x10, 0x20, 0x30],
+                error: None,
+            }],
+            persist_error: Some("read-only filesystem".into()),
+            mode: LightingMode::Individual,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = render_result(&mut out, &mut err, &result, None).unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            !stdout.contains("Saved lighting settings"),
+            "stdout: {stdout}"
+        );
+        assert!(error.to_string().contains("not recorded for boot restore"));
+        assert!(error.to_string().contains("read-only filesystem"));
+    }
+
+    #[test]
+    fn lighting_target_and_persist_errors_are_both_reported() {
+        let result = LightingResult {
+            executed: true,
+            targets: vec![TargetResult {
+                alias: "gpu".into(),
+                output: [0x10, 0x20, 0x30],
+                error: Some("permission denied".into()),
+            }],
+            persist_error: Some("disk full".into()),
+            mode: LightingMode::Sync,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = render_result(&mut out, &mut err, &result, None).unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            !stdout.contains("Saved lighting settings"),
+            "stdout: {stdout}"
+        );
+        assert!(stderr.contains("gpu: permission denied"));
+        assert!(error.to_string().contains("1 target(s) failed"));
+        assert!(error.to_string().contains("disk full"));
+    }
+
+    #[test]
+    fn config_path_reports_actionable_missing_manifest_error() {
+        let path = Path::new("/nonexistent/astracore/lighting.json");
+        let error = config_path(path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("astra lighting setup --from"));
+    }
 }

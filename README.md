@@ -37,13 +37,18 @@ custom `/etc/asusio/asusiod.json`, if there is one, has to be moved to
 On Arch Linux (other distributions: [docs/installation.md](docs/installation.md)):
 
 ```bash
-cd packaging/arch && makepkg -si           # builds and installs this checkout, starts astrad
-astra info                                 # board vendor, model and BIOS
-astra sensors                              # temperatures and fan speeds
-astra lighting set all 80C0FF --execute    # as your user; restored at every boot
-astra profile set balanced --execute       # CPU governor, EPP, boost and fan preset
+cd packaging/arch && makepkg -si            # builds and installs this checkout, starts astrad
+astra info                                  # board vendor, model and BIOS
+astra sensors                               # temperatures and fan speeds
+astra lighting list                         # inspect USB/HID interfaces (also: i2c-list)
+astra lighting setup --from /path/to/local-manifest.json # once: install a host-local lighting manifest
+astra lighting set all 80C0FF --execute     # as your user; restored at every boot
+astra profile set balanced --execute        # CPU governor, EPP, boost and fan preset
 ```
 
+Lighting aliases require a host-local manifest (`~/.config/astracore/lighting.json`,
+installed with `astra lighting setup --from /path/to/local-manifest.json`); see
+[docs/lighting.md](docs/lighting.md) for the schema and device inspection commands.
 Commands that write to hardware only preview what they would do until `--execute` is
 added. `astra --help`, `astra <command> --help` and the man pages (`man astra-lighting-set`)
 describe every option.

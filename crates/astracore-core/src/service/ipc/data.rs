@@ -80,6 +80,10 @@ pub enum FanState {
         celsius: f64,
         percent: u8,
     },
+    /// The daemon is retrying a failed handoff to firmware.
+    ReleasePending {
+        reason: String,
+    },
     /// Control was returned to firmware; the curve stays off until the daemon restarts.
     Released {
         reason: String,

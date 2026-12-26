@@ -275,9 +275,10 @@ is refused.
 `lighting_config`, `recorded` (whether astrad restores this configuration) and
 `targets`. Each target has `alias`, `kind` (`board`, `argb`, `keyboard`, `graphics`,
 `memory`, `screen` or `other`), `backend`, `white_balance`, `effects` (`effect`,
-`experimental`), `individual`, `applied` (what the current mode shows), `availability`
+`experimental`), `individual`, `applied` (the effective setting for the current mode, including effect fallback), `availability`
 (`state`: `available`, `not_ready` or `unavailable`, with a `reason`) and
-`last_error`. Readiness only checks sysfs bindings and, for the screen, that the
-lianli-daemon socket exists; results are cached for 10 seconds and refreshed after
-each write. ENE targets are classified by firmware: `AUMA0-E6K5-0107` as graphics,
+`last_error`. Readiness checks sysfs bindings and, for the screen, confirms that
+a compatible `lianli-daemon` lists the 60-LED ring. Results are cached for up to 10
+seconds and refreshed after a write. The screen's colorless animations use the
+daemon's five discrete brightness levels. ENE targets are classified by firmware: `AUMA0-E6K5-0107` as graphics,
 `AUDA0-*` and `DIMM_LED-*` as memory, matching the local identification above.
