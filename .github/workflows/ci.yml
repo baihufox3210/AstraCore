@@ -70,7 +70,7 @@ jobs:
       - name: systemd unit is valid
         shell: bash
         run: |
-          pacman -Sy --noconfirm --needed systemd >/dev/null
+          pacman -Syu --noconfirm --needed systemd >/dev/null
           verify_dir=$(mktemp -d)
           trap 'rm -rf "$verify_dir"' EXIT
           # Use an executable stub to verify the unit without installing the daemon.
