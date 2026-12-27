@@ -140,6 +140,7 @@ pub fn onboard_effect_payload(location: u8, effect: u8, rgb: Rgb) -> io::Result<
     Ok(payload)
 }
 
+#[expect(clippy::expect_used, reason = "EFFECT_STATIC is always accepted")]
 pub fn onboard_static_payload(location: u8, rgb: Rgb) -> Payload {
     onboard_effect_payload(location, EFFECT_STATIC, rgb).expect("Static is a valid effect")
 }

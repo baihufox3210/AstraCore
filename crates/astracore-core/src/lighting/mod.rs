@@ -90,6 +90,7 @@ pub struct PlannedTarget {
     endpoint: runtime::Endpoint,
     output: Rgb,
     effect: Effect,
+    brightness: u8,
 }
 
 impl PlannedTarget {
@@ -137,6 +138,7 @@ pub fn plan(config: &Config, request: &Request) -> io::Result<Vec<PlannedTarget>
                 endpoint: runtime::resolve(&configured.device)?,
                 output: corrected(request.rgb, gains, request.brightness),
                 effect: request.effect,
+                brightness: request.brightness,
             })
         })
         .collect()
@@ -157,6 +159,7 @@ pub fn execute(plan: Vec<PlannedTarget>) -> Vec<Outcome> {
                 &target.endpoint,
                 target.output,
                 target.effect,
+                target.brightness,
             ),
             alias: target.alias,
         })

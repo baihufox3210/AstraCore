@@ -5,13 +5,20 @@ use serde_json::Value;
 
 pub type CliResult = Result<(), Box<dyn std::error::Error>>;
 
+use std::io::Write;
+
 /// Every JSON document carries `schema_version: 1`.
-pub fn print_json(mut document: Value) -> CliResult {
+pub fn write_json(out: &mut impl Write, mut document: Value) -> CliResult {
     if let Value::Object(fields) = &mut document {
         fields.insert("schema_version".into(), 1.into());
     }
-    println!("{}", serde_json::to_string_pretty(&document)?);
+    writeln!(out, "{}", serde_json::to_string_pretty(&document)?)?;
     Ok(())
+}
+
+/// Every JSON document carries `schema_version: 1`.
+pub fn print_json(document: Value) -> CliResult {
+    write_json(&mut std::io::stdout().lock(), document)
 }
 
 pub fn print_warnings(warnings: &[DiscoveryWarning]) {

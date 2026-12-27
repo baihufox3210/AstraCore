@@ -27,7 +27,7 @@ use std::{
 };
 
 /// How long detection waits for the fan loop to hand its curves back before it starts.
-const PAUSE_WAIT: Duration = Duration::from_secs(6);
+const PAUSE_WAIT: Duration = Duration::from_secs(12);
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -85,7 +85,12 @@ impl ProbeIo for SysfsIo<'_> {
     }
 
     fn restore(&mut self, pwm: u8) -> io::Result<()> {
-        self.daemon.release_channel(pwm)
+        let result = self.daemon.release_channel(pwm);
+        if let Err(error) = &result {
+            self.daemon
+                .track_release(pwm, Err(io::Error::other(error.to_string())));
+        }
+        result
     }
 
     fn cpu_celsius(&mut self) -> Option<f64> {
@@ -131,21 +136,24 @@ impl Daemon {
     /// remember and is left unrecorded.
     pub(crate) fn record_firmware_modes(&self, pwms: &[u8]) -> io::Result<()> {
         let mut state = lock(&self.state);
-        let mut changed = false;
+        let mut next = state.clone();
         for &pwm in pwms {
-            if state.firmware_enable.contains_key(&pwm) {
-                continue;
-            }
             let mode = fan_hwmon::current_enable(hwmon_root(), pwm)?;
             if mode != 1 {
-                state.firmware_enable.insert(pwm, mode);
-                changed = true;
+                next.firmware_enable.insert(pwm, mode);
+            } else if !next.firmware_enable.contains_key(&pwm) {
+                return Err(invalid(format!(
+                    "pwm{pwm} is manual and has no recorded firmware mode"
+                )));
             }
         }
-        if changed && let Some(error) = self.save(&state) {
-            return Err(io::Error::other(format!(
-                "cannot save the firmware fan modes: {error}"
-            )));
+        if next.firmware_enable != state.firmware_enable {
+            if let Some(error) = self.save(&next) {
+                return Err(io::Error::other(format!(
+                    "cannot save the firmware fan modes: {error}"
+                )));
+            }
+            *state = next;
         }
         Ok(())
     }
@@ -181,14 +189,19 @@ impl Daemon {
         }
         {
             let _serialize = lock(&self.cpu);
+            if self.probing.load(Ordering::SeqCst) {
+                return Err(invalid("fan detection is running; wait for it to finish"));
+            }
             let mut state = lock(&self.state);
+            let mut next = state.clone();
             match role {
-                Some(role) => state.fan_roles.insert(pwm, role),
-                None => state.fan_roles.remove(&pwm),
+                Some(role) => next.fan_roles.insert(pwm, role),
+                None => next.fan_roles.remove(&pwm),
             };
-            if let Some(error) = self.save(&state) {
+            if let Some(error) = self.save(&next) {
                 return Err(io::Error::other(format!("cannot save the role: {error}")));
             }
+            *state = next;
             drop(state);
             // A curve on an output that is no longer a fan stops within one interval.
             self.refresh_fan_plan();
@@ -199,6 +212,7 @@ impl Daemon {
     /// Which outputs detection would raise, and why the others are skipped. With `execute`
     /// it starts the detection in the background and returns at once.
     pub fn detect_fans(self: &Arc<Self>, execute: bool) -> io::Result<FanDetectResult> {
+        let _serialize = lock(&self.cpu);
         self.sync_fan_hardware();
         let hardware = fan_hardware()?;
         let roles = self.roles();
@@ -249,7 +263,7 @@ impl Daemon {
         }
         {
             let mut detection = lock(&self.detect);
-            if detection.state == DetectState::Running {
+            if self.probing.load(Ordering::SeqCst) {
                 return Err(invalid("fan detection is already running"));
             }
             *detection = FanDetection {
@@ -261,6 +275,8 @@ impl Daemon {
             };
             result.detection = detection.clone();
         }
+        self.loop_paused.store(false, Ordering::SeqCst);
+        self.probing.store(true, Ordering::SeqCst);
         let daemon = self.clone();
         thread::spawn(move || run_detection(&daemon, &run));
         result.executed = true;
@@ -288,13 +304,14 @@ impl Daemon {
         }
         {
             let mut state = lock(&self.state);
-            state.user_fan_presets.clear();
+            let mut next = state.clone();
+            next.user_fan_presets.clear();
             if everything {
-                state.fan_map = None;
-                state.fan_roles.clear();
+                next.fan_map = None;
+                next.fan_roles.clear();
             }
             // A custom profile must not point at a preset that no longer exists.
-            if let Some(custom) = state
+            if let Some(custom) = next
                 .profile
                 .as_mut()
                 .and_then(|profile| profile.custom.as_mut())
@@ -305,9 +322,10 @@ impl Daemon {
             {
                 custom.fan_preset = None;
             }
-            if let Some(error) = self.save(&state) {
+            if let Some(error) = self.save(&next) {
                 return Err(io::Error::other(format!("cannot save the reset: {error}")));
             }
+            *state = next;
         }
         self.refresh_fan_plan();
         // Outputs the daemon has taken over and no curve drives any more go back to firmware
@@ -322,9 +340,12 @@ impl Daemon {
         let recorded: Vec<u8> = lock(&self.state).firmware_enable.keys().copied().collect();
         for pwm in recorded.into_iter().filter(|pwm| !driven.contains(pwm)) {
             match self.release_channel(pwm) {
-                Ok(()) => result.released.push(pwm),
+                Ok(()) => {
+                    self.track_release(pwm, Ok(()));
+                    result.released.push(pwm);
+                }
                 Err(error) => {
-                    eprintln!("fans: pwm{pwm} could not be released: {error}");
+                    self.track_release(pwm, Err(io::Error::other(error.to_string())));
                     result.release_errors.push(format!("pwm{pwm}: {error}"));
                 }
             }
@@ -349,7 +370,6 @@ fn wait_for_pause(daemon: &Daemon) -> bool {
 
 fn run_detection(daemon: &Arc<Daemon>, pwms: &[u8]) {
     // The fan loop releases its curves while this flag is set and resumes when it clears.
-    daemon.probing.store(true, Ordering::SeqCst);
     let detection = if wait_for_pause(daemon) {
         let mut io = SysfsIo { daemon };
         let channels = fan_probe::probe_all(

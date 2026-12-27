@@ -2,6 +2,7 @@
 //!
 //! The socket's file mode is the first gate; this policy is checked again per request
 //! using the peer's kernel-reported credentials.
+#![forbid(unsafe_code)]
 use std::fmt;
 
 /// Kernel-reported identity of a connected client.

@@ -1,8 +1,11 @@
 [package]
 name = "astracore-discovery"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 version.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 astracore-types = { version = "0.1.0", path = "../astracore-types" }
@@ -10,3 +13,6 @@ serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1"

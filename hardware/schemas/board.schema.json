@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/baihufox3210/AstraCore/raw/main/hardware/schemas/board.schema.json",
+  "title": "AstraCore board profile",
+  "description": "Maps a motherboard's Super I/O fan and voltage inputs to its physical headers. Loaded by astracore-core (crates/astracore-core/src/board.rs), which also enforces the cross-field rules noted below.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "vendor", "boards", "controller", "sources", "verification", "fan_headers", "voltages"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional, for editors: ../schemas/board.schema.json"
+    },
+    "schema_version": { "const": 1 },
+    "vendor": {
+      "type": "string",
+      "minLength": 1,
+      "description": "DMI board vendor exactly as in /sys/class/dmi/id/board_vendor"
+    },
+    "boards": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "DMI board names exactly as in /sys/class/dmi/id/board_name; matched verbatim"
+    },
+    "controller": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$",
+      "description": "hwmon chip name the inputs belong to, e.g. nct6799"
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Where the mapping comes from: manuals, other projects, measurements"
+    },
+    "verification": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What was measured on real hardware, when, and what is only assumed"
+    },
+    "fan_headers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/fan_header" },
+      "description": "Each tach must appear once. A header with shares_pwm_with must use the same pwm as the named header."
+    },
+    "voltages": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/voltage" }
+    }
+  },
+  "$defs": {
+    "fan_header": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tach", "pwm", "header", "label", "kind"],
+      "properties": {
+        "tach": { "type": "integer", "minimum": 1, "maximum": 255, "description": "N of fanN_input" },
+        "pwm": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 255,
+          "description": "N of the pwmN that drives this header, or null when it has none"
+        },
+        "header": { "type": "string", "minLength": 1, "description": "Silkscreen name, e.g. CHA_FAN1" },
+        "label": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": ["fan", "pump"],
+          "description": "Pumps are never driven by fan curves"
+        },
+        "shares_pwm_with": {
+          "type": ["string", "null"],
+          "description": "Header name of another header driven by the same pwm"
+        }
+      }
+    },
+    "voltage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "label", "scale"],
+      "properties": {
+        "input": { "type": "integer", "minimum": 0, "maximum": 255, "description": "N of inN_input" },
+        "label": { "type": "string", "minLength": 1 },
+        "scale": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "External divider factor applied to the kernel value"
+        }
+      }
+    }
+  }
+}

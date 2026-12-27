@@ -1,4 +1,5 @@
 {
+  "$schema": "../schemas/board.schema.json",
   "schema_version": 1,
   "vendor": "ASUSTeK COMPUTER INC.",
   "boards": ["ROG STRIX B850-A GAMING WIFI7 S NEO"],

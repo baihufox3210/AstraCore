@@ -1,8 +1,11 @@
 [package]
 name = "astra-helper"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 version.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 astracore-core = { path = "../../crates/astracore-core" }

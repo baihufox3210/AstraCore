@@ -6,8 +6,12 @@ post_install() {
     systemctl daemon-reload
     systemctl enable --now astrad.service
     echo "==> AstraCore: state recorded by asusio (fan presets, roles, lighting) is carried over"
-    echo "    on the first start. On a new machine, run once as your user:"
-    echo "    astra lighting set all <RRGGBB> --execute   (no sudo; restored at every boot)"
+    echo "    on the first start. On a new machine, as your user:"
+    echo "    1. Inspect devices: astra lighting list   (and: astra lighting i2c-list)"
+    echo "    2. Install a host-local schema-1 manifest (see docs/lighting.md):"
+    echo "       astra lighting setup --from /path/to/local-manifest.json"
+    echo "    3. Apply lighting (no sudo; restored at every boot):"
+    echo "       astra lighting set all <RRGGBB> --execute"
 }
 
 post_upgrade() {

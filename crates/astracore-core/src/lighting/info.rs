@@ -245,8 +245,26 @@ fn is_socket(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
-/// Resolve the device binding (sysfs only) and, for the screen, check that the
-/// lianli-daemon socket exists.
+/// Identify the current USB attachment and the daemon instance that exposes it.
+pub fn screen_connection(device: &Device) -> io::Result<(std::path::PathBuf, String)> {
+    let Device::Screen {
+        daemon_socket,
+        usb_id,
+    } = device
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a screen target",
+        ));
+    };
+    let node = astracore_backends::lianli_screen::inspect(
+        usb_id,
+        Path::new(astracore_discovery::sysfs::USB),
+    )?;
+    let instance = astracore_backends::lianli_ipc::ready_instance(daemon_socket, usb_id)?;
+    Ok((node, instance))
+}
+
 pub fn availability(device: &Device) -> Availability {
     if let Device::Screen { daemon_socket, .. } = device
         && !is_socket(daemon_socket)
@@ -256,6 +274,14 @@ pub fn availability(device: &Device) -> Availability {
                 "waiting for lianli-daemon ({} is not present; it starts after login)",
                 daemon_socket.display()
             ),
+        };
+    }
+    if matches!(device, Device::Screen { .. }) {
+        return match screen_connection(device) {
+            Ok(_) => Availability::Available,
+            Err(error) => Availability::NotReady {
+                reason: error.to_string(),
+            },
         };
     }
     match runtime::resolve(device) {

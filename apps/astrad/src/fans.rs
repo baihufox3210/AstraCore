@@ -1,6 +1,9 @@
 //! Fan-curve loop. Any error hands the channel back to firmware control, and an
 //! independent over-temperature guard does the same whatever the curves say.
-use crate::{daemon::Daemon, signals};
+use crate::{
+    daemon::{Daemon, lock},
+    notify, signals,
+};
 use astracore_backends::fan_hwmon;
 use astracore_core::{
     fan_curve::{
@@ -19,19 +22,6 @@ type Controller = CurveController<HwmonTemperature, HwmonPwm>;
 fn controller(daemon: &Daemon, curve: &FanCurve) -> io::Result<Controller> {
     daemon.record_firmware_modes(&[curve.channel])?;
     let recorded = daemon.firmware_enable(curve.channel);
-    if recorded.is_none() {
-        let name =
-            fan_hwmon::controller_name(std::path::Path::new(astracore_discovery::sysfs::HWMON))?;
-        if fan_hwmon::default_firmware_enable(&name).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "pwm{} is under manual control and {name} has no known firmware mode to return to",
-                    curve.channel
-                ),
-            ));
-        }
-    }
     CurveController::new(
         curve.clone(),
         HwmonTemperature::new(curve.sensor.clone()),
@@ -39,13 +29,49 @@ fn controller(daemon: &Daemon, curve: &FanCurve) -> io::Result<Controller> {
     )
 }
 
-fn release(controller: &mut Controller, reason: String) -> FanState {
+impl Daemon {
+    pub(crate) fn track_release(&self, channel: u8, result: io::Result<()>) {
+        match result {
+            Ok(()) => {
+                lock(&self.fan_release_pending).remove(&channel);
+            }
+            Err(error) => {
+                eprintln!("fans: pwm{channel} firmware restore failed: {error}");
+                lock(&self.fan_release_pending).insert(channel, error.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn fan_statuses(&self) -> Vec<FanStatus> {
+        let mut statuses = lock(&self.fans).clone();
+        for (&channel, reason) in lock(&self.fan_release_pending).iter() {
+            let state = FanState::ReleasePending {
+                reason: reason.clone(),
+            };
+            if let Some(status) = statuses.iter_mut().find(|status| status.channel == channel) {
+                status.state = state;
+            } else {
+                statuses.push(FanStatus {
+                    channel,
+                    sensor: String::new(),
+                    state,
+                });
+            }
+        }
+        statuses
+    }
+
+    fn retry_releases(&self) {
+        let channels: Vec<_> = lock(&self.fan_release_pending).keys().copied().collect();
+        for channel in channels {
+            self.track_release(channel, self.release_channel(channel));
+        }
+    }
+}
+
+fn release(daemon: &Daemon, controller: &mut Controller, reason: String) -> FanState {
     let channel = controller.curve().channel;
-    let reason = match controller.release() {
-        Ok(()) => reason,
-        Err(error) => format!("{reason}; firmware restore also failed: {error}"),
-    };
-    eprintln!("fans: pwm{channel} released to firmware: {reason}");
+    daemon.track_release(channel, controller.release());
     FanState::Released { reason }
 }
 
@@ -100,9 +126,9 @@ fn publish_released(daemon: &Daemon, curves: &[FanCurve], reason: &str) {
 }
 
 /// Hand every running controller back to firmware.
-fn stop(controllers: &mut [Option<Controller>], reason: &str) {
+fn stop(daemon: &Daemon, controllers: &mut [Option<Controller>], reason: &str) {
     for controller in controllers.iter_mut().flatten() {
-        release(controller, reason.to_owned());
+        release(daemon, controller, reason.to_owned());
     }
 }
 
@@ -115,22 +141,36 @@ pub fn run(daemon: &Daemon) {
     let (mut generation, plan) = daemon.fan_plan();
     let mut curves = plan.curves;
     let mut guard = ThermalGuard::default();
-    let mut controllers = start(daemon, &curves);
-    let interval = Duration::from_millis(daemon.config.fan_interval_ms);
+    let mut controllers = Vec::new();
+    let mut restart = true;
+    let mut interval = Duration::from_millis(daemon.config.fan_interval_ms);
+    // Ping at least twice per watchdog period, whatever the configured fan interval.
+    if let Some(watchdog) = notify::watchdog_interval() {
+        interval = interval.min(watchdog / 2);
+    }
     let thermal_reason = format!("CPU above {THERMAL_RELEASE_CELSIUS} °C: firmware control");
     let mut paused = false;
 
     loop {
+        notify::watchdog();
+        let operation = lock(&daemon.cpu);
+        if !daemon.loop_paused.load(Ordering::SeqCst) {
+            daemon.retry_releases();
+        }
         // Fan detection owns the outputs while it runs: hand every curve back to firmware,
         // say so, and wait. Curves restart from scratch afterwards.
         if daemon.probing.load(Ordering::SeqCst) {
             if !paused {
-                stop(&mut controllers, "fan detection");
+                stop(daemon, &mut controllers, "fan detection");
                 controllers = Vec::new();
                 publish_released(daemon, &curves, "fan detection is running");
                 paused = true;
             }
-            daemon.loop_paused.store(true, Ordering::SeqCst);
+            daemon.loop_paused.store(
+                lock(&daemon.fan_release_pending).is_empty(),
+                Ordering::SeqCst,
+            );
+            drop(operation);
             if !signals::sleep(interval) {
                 break;
             }
@@ -139,40 +179,40 @@ pub fn run(daemon: &Daemon) {
         if paused {
             paused = false;
             daemon.loop_paused.store(false, Ordering::SeqCst);
-            controllers = if guard.held() {
-                Vec::new()
-            } else {
-                start(daemon, &curves)
-            };
+            restart = true;
         }
         let (current, plan) = daemon.fan_plan();
         if current != generation {
-            stop(&mut controllers, "fan preset changed");
+            stop(daemon, &mut controllers, "fan preset changed");
+            publish_released(daemon, &curves, "fan preset changed");
             generation = current;
             curves = plan.curves;
+            controllers.clear();
+            restart = true;
             if guard.held() {
-                controllers = Vec::new();
                 publish_released(daemon, &curves, &thermal_reason);
-            } else {
-                controllers = start(daemon, &curves);
             }
         }
         if !curves.is_empty() {
             match guard.update(telemetry::tctl().ok()) {
                 GuardAction::Release => {
                     eprintln!("fans: thermal protection, curves released to firmware");
-                    stop(&mut controllers, "thermal protection");
+                    stop(daemon, &mut controllers, "thermal protection");
                     controllers = Vec::new();
                     publish_released(daemon, &curves, &thermal_reason);
                 }
                 GuardAction::Resume => {
                     eprintln!("fans: CPU cooled down, curves resumed");
-                    controllers = start(daemon, &curves);
+                    restart = true;
                 }
                 GuardAction::None => {}
             }
         }
         daemon.thermal_hold.store(guard.held(), Ordering::Relaxed);
+        if restart && !guard.held() && lock(&daemon.fan_release_pending).is_empty() {
+            controllers = start(daemon, &curves);
+            restart = false;
+        }
         for (index, slot) in controllers.iter_mut().enumerate() {
             let Some(controller) = slot else { continue };
             let state = match controller.tick() {
@@ -181,18 +221,19 @@ pub fn run(daemon: &Daemon) {
                     percent: tick.percent,
                 },
                 Err(error) => {
-                    let state = release(controller, error.to_string());
+                    let state = release(daemon, controller, error.to_string());
                     *slot = None;
                     state
                 }
             };
             daemon.fans.lock().unwrap_or_else(|p| p.into_inner())[index].state = state;
         }
+        drop(operation);
         if !signals::sleep(interval) {
             break;
         }
     }
-    stop(&mut controllers, "daemon stopping");
+    stop(daemon, &mut controllers, "daemon stopping");
 }
 
 /// Release every channel any curve may have driven, each to the firmware mode recorded
@@ -204,8 +245,13 @@ pub fn release_all(
 ) -> io::Result<()> {
     let mut failures = Vec::new();
     for &channel in channels {
-        let result = HwmonPwm::with_firmware_enable(channel, recorded.get(&channel).copied())
-            .and_then(|mut pwm| pwm.release());
+        let root = std::path::Path::new(astracore_discovery::sysfs::HWMON);
+        let result = match fan_hwmon::current_enable(root, channel) {
+            Ok(1) => HwmonPwm::with_firmware_enable(channel, recorded.get(&channel).copied())
+                .and_then(|mut pwm| pwm.release()),
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
         match result {
             Ok(()) => eprintln!("fans: pwm{channel} returned to firmware control"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {

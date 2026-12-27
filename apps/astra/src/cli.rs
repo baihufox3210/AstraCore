@@ -67,6 +67,19 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Print a board profile draft for this machine, to contribute to hardware/boards/
+    BoardDraft,
+
+    /// Print a shell completion script, e.g. `astra completions zsh > _astra`
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
+    /// Write man pages for astra and every subcommand into a directory (used by packaging)
+    #[command(hide = true)]
+    Manpages { dir: PathBuf },
+
     /// Inspect the astrad system service (boot restore, fan curves)
     Daemon {
         #[arg(long, global = true, default_value = astracore_core::service::DEFAULT_SOCKET)]
@@ -88,6 +101,9 @@ pub enum Commands {
         /// Host-local lighting configuration (required explicitly under sudo)
         #[arg(long, global = true)]
         config: Option<PathBuf>,
+        /// astrad Unix socket path (overrides the default and disables direct fallback for `set`)
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
         #[command(subcommand)]
         action: LightingAction,
     },
@@ -268,7 +284,8 @@ pub struct LightArgs {
 }
 
 /// A named lighting request. With `--execute`, it goes through astrad when that is
-/// running (no sudo; recorded for boot restore), otherwise directly to hardware.
+/// running (no sudo; recorded for boot restore), otherwise directly to hardware unless
+/// `--socket` is specified.
 #[derive(Args)]
 pub struct SetArgs {
     /// Configured alias, or `all`
@@ -277,7 +294,8 @@ pub struct SetArgs {
     pub light: LightArgs,
     #[arg(long)]
     pub execute: bool,
-    /// Write hardware directly even when astrad is running (not recorded for boot)
+    /// Write hardware directly even when astrad is running (not recorded for boot;
+    /// cannot be combined with `--socket`)
     #[arg(long)]
     pub direct: bool,
 }
@@ -441,4 +459,45 @@ pub enum DiagnosticAction {
         #[arg(long)]
         execute: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lighting_socket_flag_works_before_and_after_subcommand() {
+        let before = Cli::try_parse_from([
+            "astra",
+            "lighting",
+            "--socket",
+            "/tmp/custom.sock",
+            "set",
+            "all",
+            "80C0FF",
+        ])
+        .unwrap();
+        let after = Cli::try_parse_from([
+            "astra",
+            "lighting",
+            "set",
+            "all",
+            "80C0FF",
+            "--socket",
+            "/tmp/custom.sock",
+        ])
+        .unwrap();
+        for cli in [before, after] {
+            let Commands::Lighting { socket, .. } = cli.command else {
+                panic!("expected lighting command");
+            };
+            assert_eq!(socket, Some(PathBuf::from("/tmp/custom.sock")));
+        }
+
+        let omitted = Cli::try_parse_from(["astra", "lighting", "set", "all", "80C0FF"]).unwrap();
+        let Commands::Lighting { socket, .. } = omitted.command else {
+            panic!("expected lighting command");
+        };
+        assert_eq!(socket, None);
+    }
 }

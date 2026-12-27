@@ -172,3 +172,77 @@ pub fn hid_descriptor(device_id: &str, json: bool) -> CliResult {
     }
     Ok(())
 }
+
+pub fn completions(shell: clap_complete::Shell) -> CliResult {
+    let mut command = <crate::cli::Cli as clap::CommandFactory>::command();
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "astra", &mut script);
+    // Write through io::Write so a closed pipe is an error rather than a panic.
+    std::io::Write::write_all(&mut std::io::stdout().lock(), &script)?;
+    Ok(())
+}
+
+pub fn manpages(dir: &std::path::Path) -> CliResult {
+    std::fs::create_dir_all(dir)?;
+    let command = <crate::cli::Cli as clap::CommandFactory>::command();
+    clap_mangen::generate_to(command, dir)?;
+    Ok(())
+}
+
+/// N of every `<prefix>N_input` file in a hwmon directory.
+fn input_numbers(dir: &std::path::Path, prefix: &str) -> Vec<u8> {
+    let mut numbers: Vec<u8> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.strip_prefix(prefix)?
+                .strip_suffix("_input")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+pub fn board_draft() -> CliResult {
+    use astracore_core::board::{self, DraftInputs};
+    let identity = astracore_discovery::discover_board()?;
+    let report = astracore_backends::fan_hwmon::discover_fan_controllers(std::path::Path::new(
+        astracore_discovery::sysfs::HWMON,
+    ))?;
+    let controller = report.devices.first().ok_or(
+        "no supported fan controller in /sys/class/hwmon; load its driver (e.g. nct6775) first",
+    )?;
+    let inputs = DraftInputs {
+        vendor: identity.vendor,
+        model: identity.model,
+        controller: controller.name.clone(),
+        tachs: controller
+            .fan_speeds
+            .iter()
+            .map(|fan| fan.channel)
+            .collect(),
+        pwms: controller
+            .pwm_channels
+            .iter()
+            .map(|pwm| pwm.channel)
+            .collect(),
+        voltages: input_numbers(&controller.sysfs_path, "in"),
+    };
+    if let Some(existing) = board::detect() {
+        eprintln!(
+            "note: this board already has a profile ({}); the draft ignores it",
+            existing.boards.join(", ")
+        );
+    }
+    eprintln!(
+        "Save as hardware/boards/<vendor>-<board>.json, replace every TODO and check each\n\
+         tach/pwm pair by measurement; see hardware/README.md."
+    );
+    // Serialized from the struct directly so fields keep the order of existing profiles.
+    println!("{}", serde_json::to_string_pretty(&board::draft(&inputs))?);
+    Ok(())
+}

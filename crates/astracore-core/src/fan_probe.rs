@@ -53,13 +53,19 @@ impl Default for ProbeConfig {
 pub enum Stop {
     Hot,
     Cancelled,
+    RestoreFailed,
 }
 
 fn note(result: &mut ProbedChannel, text: impl Into<String>) {
     result.note = Some(text.into());
 }
 
-/// Test one output. The firmware mode is always restored before returning.
+fn too_hot(io: &mut dyn ProbeIo, cfg: &ProbeConfig) -> bool {
+    io.cpu_celsius()
+        .is_none_or(|c| !c.is_finite() || c >= cfg.abort_celsius)
+}
+
+/// Test one output, attempting to restore firmware control before returning.
 pub fn probe_channel(
     io: &mut dyn ProbeIo,
     cfg: &ProbeConfig,
@@ -111,6 +117,13 @@ pub fn probe_channel(
         .target_percent
         .max(baseline.saturating_add(cfg.min_step))
         .min(100);
+    if too_hot(io, cfg) {
+        note(
+            &mut result,
+            "stopped: the CPU is too hot or its temperature is unavailable",
+        );
+        return (result, Some(Stop::Hot));
+    }
     if let Err(error) = io.before_takeover(pwm) {
         note(
             &mut result,
@@ -118,8 +131,25 @@ pub fn probe_channel(
         );
         return (result, None);
     }
+    if too_hot(io, cfg) {
+        note(
+            &mut result,
+            "stopped: the CPU is too hot or its temperature is unavailable",
+        );
+        return (result, Some(Stop::Hot));
+    }
+    if !io.sleep(Duration::ZERO) {
+        note(&mut result, "stopped: the service is shutting down");
+        return (result, Some(Stop::Cancelled));
+    }
     if let Err(error) = io.set_manual(pwm, target) {
-        let _ = io.restore(pwm);
+        if let Err(restore) = io.restore(pwm) {
+            note(
+                &mut result,
+                format!("WARNING: cannot raise it: {error}; firmware restore failed: {restore}"),
+            );
+            return (result, Some(Stop::RestoreFailed));
+        }
         note(&mut result, format!("cannot raise it: {error}"));
         return (result, None);
     }
@@ -133,7 +163,7 @@ pub fn probe_channel(
             break;
         }
         elapsed = second;
-        if io.cpu_celsius().is_none_or(|c| c >= cfg.abort_celsius) {
+        if too_hot(io, cfg) {
             stop = Some(Stop::Hot);
             break;
         }
@@ -141,7 +171,13 @@ pub fn probe_channel(
             after = speeds;
         }
     }
-    let restored = io.restore(pwm);
+    if let Err(error) = io.restore(pwm) {
+        note(
+            &mut result,
+            format!("WARNING: could not restore the firmware mode: {error}"),
+        );
+        return (result, Some(Stop::RestoreFailed));
+    }
     if stop.is_none() {
         io.sleep(cfg.recover);
     }
@@ -158,14 +194,13 @@ pub fn probe_channel(
             })
         })
         .collect();
-    match (&stop, restored) {
-        (Some(Stop::Hot), _) => note(&mut result, "stopped: the CPU is too hot"),
-        (Some(Stop::Cancelled), _) => note(&mut result, "stopped: the service is shutting down"),
-        (None, Err(error)) => note(
+    match stop {
+        Some(Stop::Hot) => note(
             &mut result,
-            format!("WARNING: could not restore the firmware mode: {error}"),
+            "stopped: the CPU is too hot or its temperature is unavailable",
         ),
-        (None, Ok(())) => {}
+        Some(Stop::Cancelled) => note(&mut result, "stopped: the service is shutting down"),
+        _ => {}
     }
     (result, stop)
 }
@@ -212,6 +247,7 @@ mod tests {
         log: Vec<String>,
         celsius: f64,
         fail_set: Option<u8>,
+        fail_restore: bool,
         cancel_after: Option<usize>,
         sleeps: usize,
     }
@@ -225,6 +261,7 @@ mod tests {
                 log: Vec::new(),
                 celsius: 50.0,
                 fail_set: None,
+                fail_restore: false,
                 cancel_after: None,
                 sleeps: 0,
             }
@@ -263,14 +300,19 @@ mod tests {
         }
         fn restore(&mut self, pwm: u8) -> io::Result<()> {
             self.log.push(format!("restore {pwm}"));
+            if self.fail_restore {
+                return Err(io::Error::other("restore failed"));
+            }
             self.enable.insert(pwm, 5);
             Ok(())
         }
         fn cpu_celsius(&mut self) -> Option<f64> {
             Some(self.celsius)
         }
-        fn sleep(&mut self, _duration: Duration) -> bool {
-            self.sleeps += 1;
+        fn sleep(&mut self, duration: Duration) -> bool {
+            if !duration.is_zero() {
+                self.sleeps += 1;
+            }
             self.cancel_after.is_none_or(|limit| self.sleeps <= limit)
         }
     }
@@ -345,19 +387,31 @@ mod tests {
     }
 
     #[test]
-    fn a_hot_cpu_stops_the_run_and_restores_the_output() {
+    fn a_hot_cpu_stops_the_run_before_touching_any_output() {
         let mut chip = Chip::new();
         chip.celsius = 86.0;
         let results = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
         assert!(!results[0].tested && !results[1].tested);
         assert!(results[0].note.as_ref().unwrap().contains("too hot"));
         assert!(results[1].note.as_ref().unwrap().contains("not tested"));
-        assert!(chip.log.contains(&"restore 2".to_owned()));
-        assert!(
-            !chip.log.iter().any(|entry| entry.starts_with("set 4")),
-            "pwm4 untouched"
-        );
+        assert!(chip.log.is_empty());
         assert!(chip.enable.values().all(|mode| *mode == 5));
+    }
+
+    #[test]
+    fn failed_restore_stops_the_remaining_probes() {
+        let mut chip = Chip::new();
+        chip.fail_restore = true;
+        let results = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
+        assert!(
+            results[0]
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("restore failed")
+        );
+        assert!(!results[1].tested);
+        assert!(!chip.log.iter().any(|entry| entry.starts_with("set 4")));
     }
 
     #[test]

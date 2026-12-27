@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the channel and components; rustup installs them on first use.
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV (rust-version in Cargo.toml)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --workspace --all-targets --locked
+
+  deny:
+    name: cargo-deny (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  hardware:
+    name: Board profiles match the JSON Schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run check-jsonschema --check-metaschema hardware/schemas/board.schema.json
+      - run: pipx run check-jsonschema --schemafile hardware/schemas/board.schema.json hardware/boards/*.json
+
+  packaging:
+    name: Arch packaging
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: .SRCINFO matches PKGBUILD
+        run: |
+          useradd -m builder
+          chown -R builder packaging/aur
+          cd packaging/aur
+          su builder -c 'makepkg --printsrcinfo' > /tmp/SRCINFO
+          diff -u .SRCINFO /tmp/SRCINFO
+      - name: systemd unit is valid
+        shell: bash
+        run: |
+          pacman -Syu --noconfirm --needed systemd >/dev/null
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir"' EXIT
+          # Use an executable stub to verify the unit without installing the daemon.
+          mkdir "$verify_dir/bin"
+          printf '#!/bin/sh\n' > "$verify_dir/bin/astrad"
+          chmod 755 "$verify_dir/bin/astrad"
+          sed -e "s|@BINDIR@|$verify_dir/bin|g" -e 's|@CONFIG@|/etc/astracore/astrad.json|g' \
+            packaging/systemd/astrad.service.in > "$verify_dir/astrad.service"
+          if grep -E '@[A-Z_]+@' "$verify_dir/astrad.service"; then
+            echo "Unexpanded template placeholder in astrad.service" >&2
+            exit 1
+          fi
+          systemd-analyze verify --recursive-errors=one --man=no "$verify_dir/astrad.service"

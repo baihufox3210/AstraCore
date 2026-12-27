@@ -1,8 +1,11 @@
 [package]
 name = "astracore-policy"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 version.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 

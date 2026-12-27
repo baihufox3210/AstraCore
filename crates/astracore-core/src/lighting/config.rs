@@ -27,7 +27,7 @@ pub struct Target {
     pub white_balance: Rgb,
     pub device: Device,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Device {
     AuraArgb {
@@ -259,9 +259,9 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(parent.join(name))?;
-        // SAFETY: flock takes a live descriptor and scalar flags. Closing the returned
-        // File releases this lock, including on every early error path.
+        // Closing the returned File releases this lock, including on every early error path.
         loop {
+            // SAFETY: flock takes a live descriptor and scalar flags.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
                 break;
             }
