@@ -20,6 +20,9 @@ To release `X.Y.Z`:
 ## [Unreleased]
 
 ### Added
+- Separate write permissions for client groups and active local sessions.
+- `astra fans reset --json` reports the resulting plan and firmware handoffs.
+- A reproducible benchmark for shared hwmon temperature sampling.
 - `astrad` speaks sd_notify: the unit is `Type=notify` with a 30 s watchdog fed by the
   fan-curve loop, so a hung loop gets the daemon restarted and the fans released.
 - `astra board-draft` prints a board profile skeleton for this machine; board profiles have
@@ -35,12 +38,22 @@ To release `X.Y.Z`:
   end-to-end tests of the fan-curve sysfs write path.
 
 ### Changed
+- Fan curves and thermal protection share one fresh hwmon scan per interval.
+- Telemetry clients share an on-demand sample for up to 500 ms. NVML opens
+  are retried with backoff when the driver is unavailable.
+- The daemon bounds concurrent IPC handlers and message sizes, and limits
+  root service capabilities and access to daemon configuration and state.
 - The systemd unit is sandboxed further (`systemd-analyze security` 8.8 → 4.0) while
   `/sys` and `/dev` stay writable.
 - Documentation moved from the README into `docs/`.
 - Minimum supported Rust version is 1.88. Release builds use fat LTO.
 
 ### Fixed
+- Fan reset reports the configured plan when administrator curves still apply.
+  Faulted curves stay off until the plan changes or the daemon restarts.
+- CPU usage stays within range when the kernel's iowait counter goes backwards.
+  CPU topology changes reset the sampling baseline.
+- Boot restore reports CPU profile persistence errors.
 - `astra-helper install` now creates the `astracore` group through sysusers; without it,
   installs made by the helper could not grant socket access to group members.
 

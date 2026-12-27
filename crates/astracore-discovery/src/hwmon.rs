@@ -55,7 +55,23 @@ fn identify_device(path: &Path, name: &str) -> (std::path::PathBuf, String, Stri
 
 /// Scan `root` (normally [`crate::sysfs::HWMON`]); unreadable entries become warnings.
 pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevice>> {
-    let root = root.as_ref();
+    scan(root.as_ref(), |_| true, true)
+}
+
+/// Read temperatures from every matching chip in a single pass. Still check every
+/// name so a second sensor with the same chip and label cannot be missed.
+pub fn temperatures(
+    root: impl AsRef<Path>,
+    include_chip: impl Fn(&str) -> bool,
+) -> io::Result<DiscoveryReport<HwmonDevice>> {
+    scan(root.as_ref(), include_chip, false)
+}
+
+fn scan(
+    root: &Path,
+    include_chip: impl Fn(&str) -> bool,
+    include_fans: bool,
+) -> io::Result<DiscoveryReport<HwmonDevice>> {
     let mut report = DiscoveryReport::default();
 
     for entry in fs::read_dir(root)? {
@@ -77,6 +93,9 @@ pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevic
             });
             continue;
         };
+        if !include_chip(&name) {
+            continue;
+        }
 
         let mut sensors = Vec::new();
 
@@ -122,7 +141,7 @@ pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevic
                         milli_celsius: value,
                     },
                 }
-            } else if let Some(n) = channel_number(&filename, "fan") {
+            } else if include_fans && let Some(n) = channel_number(&filename, "fan") {
                 let Ok(value) = read_trimmed(&attr.path()) else {
                     report.warnings.push(DiscoveryWarning {
                         path: attr.path(),
@@ -185,7 +204,7 @@ pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevic
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_number, discover, identify_device};
+    use super::{channel_number, discover, identify_device, temperatures};
     use astracore_types::{HwmonDevice, SensorReading, SensorValue};
     use std::{fs, os::unix::fs::symlink, time::SystemTime};
 
@@ -219,6 +238,11 @@ mod tests {
         let sysfs_path = fs::canonicalize(&device).unwrap();
         let report = discover(&root).unwrap();
         let result = report.devices.clone();
+        let filtered = temperatures(&root, |chip| chip == "testchip").unwrap();
+        assert_eq!(filtered.devices.len(), 1);
+        assert_eq!(filtered.devices[0].sensors, result[0].sensors[..1]);
+        assert_eq!(filtered.warnings.len(), 1, "skip the unrelated empty chip");
+        assert_eq!(filtered.warnings[0].reason, "invalid temperature value");
         fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(

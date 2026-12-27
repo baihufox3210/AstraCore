@@ -25,7 +25,8 @@ pub fn run(action: FanAction) -> CliResult {
             socket,
             execute,
             everything,
-        } => return super::fan_presets::reset(&socket, execute, everything),
+            json,
+        } => return super::fan_presets::reset(&socket, execute, everything, json),
         FanAction::List { json } => {
             let report = fan_hwmon::discover_fan_controllers(root)?;
             if json {

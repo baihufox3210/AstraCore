@@ -158,8 +158,7 @@ pub enum FanAction {
         #[arg(value_enum)]
         role: RoleArg,
     },
-    /// Reset to the system defaults: delete every saved preset and return the fans to
-    /// firmware control
+    /// Remove saved presets and restore configured fan defaults (firmware if no curves apply)
     Reset {
         #[arg(long, default_value = astracore_core::service::DEFAULT_SOCKET)]
         socket: PathBuf,
@@ -168,6 +167,8 @@ pub enum FanAction {
         /// Also forget the detection result and the confirmed roles
         #[arg(long)]
         everything: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Save or delete a fan preset through astrad; no sudo, and a saved preset that the
     /// active profile uses drives the fans at once

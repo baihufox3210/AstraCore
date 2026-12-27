@@ -3,16 +3,18 @@
 //! roles, and resetting to the system defaults.
 use crate::{
     daemon::{Daemon, lock},
-    fan_presets::fan_hardware,
+    fan_presets::{fan_hardware, fingerprint},
     signals,
 };
 use astracore_backends::fan_hwmon;
 use astracore_core::{
+    cpu_profile::{self, FanPlan},
     fan_curve::{HwmonPwm, PwmOutput},
     fan_map::{self, FULL_SPEED_PERCENT, FanMap, FanRole},
     fan_probe::{self, ProbeConfig, ProbeIo},
     service::ipc::{
         DetectPlanItem, DetectState, FanDetectResult, FanDetection, FanResetResult, FanSetup,
+        FanState,
     },
     telemetry,
 };
@@ -37,14 +39,6 @@ fn hwmon_root() -> &'static Path {
     Path::new(sysfs::HWMON)
 }
 
-fn controller() -> io::Result<fan_hwmon::FanController> {
-    fan_hwmon::discover_fan_controllers(hwmon_root())?
-        .devices
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no fan controller"))
-}
-
 fn percent(raw: u8) -> u8 {
     ((u16::from(raw) * 100 + 127) / 255) as u8
 }
@@ -56,7 +50,7 @@ struct SysfsIo<'a> {
 
 impl ProbeIo for SysfsIo<'_> {
     fn duty_percent(&mut self, pwm: u8) -> io::Result<u8> {
-        controller()?
+        fan_hardware()?
             .pwm_channels
             .iter()
             .find(|channel| channel.channel == pwm)
@@ -69,7 +63,7 @@ impl ProbeIo for SysfsIo<'_> {
     }
 
     fn rpms(&mut self) -> io::Result<BTreeMap<u8, u64>> {
-        Ok(controller()?
+        Ok(fan_hardware()?
             .fan_speeds
             .iter()
             .map(|fan| (fan.channel, fan.rpm))
@@ -110,18 +104,20 @@ impl Daemon {
         let Ok(hardware) = fan_hardware() else {
             return;
         };
-        let board = astracore_discovery::discover_board().ok();
-        let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
+        self.bind_hardware(&fingerprint(&hardware));
+    }
+
+    fn bind_hardware(&self, identity: &str) {
         let mut state = lock(&self.state);
-        let before = state.fan_fingerprint.clone();
-        if state.bind_fan_hardware(&fingerprint) {
+        if state.fan_fingerprint.as_deref() == Some(identity) {
+            return;
+        }
+        if state.bind_fan_hardware(identity) {
             eprintln!(
                 "fans: this state file belongs to other hardware; roles and detection results were discarded, saved presets kept"
             );
         }
-        if state.fan_fingerprint != before
-            && let Some(error) = self.save(&state)
-        {
+        if let Some(error) = self.save(&state) {
             eprintln!("fans: cannot save the hardware fingerprint: {error}");
         }
     }
@@ -135,19 +131,24 @@ impl Daemon {
     /// be restored exactly. An output that is already under manual control has no mode to
     /// remember and is left unrecorded.
     pub(crate) fn record_firmware_modes(&self, pwms: &[u8]) -> io::Result<()> {
+        let observed = pwms
+            .iter()
+            .map(|&pwm| fan_hwmon::current_enable(hwmon_root(), pwm).map(|mode| (pwm, mode)))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut state = lock(&self.state);
-        let mut next = state.clone();
-        for &pwm in pwms {
-            let mode = fan_hwmon::current_enable(hwmon_root(), pwm)?;
+        let mut modes = state.firmware_enable.clone();
+        for (pwm, mode) in observed {
             if mode != 1 {
-                next.firmware_enable.insert(pwm, mode);
-            } else if !next.firmware_enable.contains_key(&pwm) {
+                modes.insert(pwm, mode);
+            } else if !modes.contains_key(&pwm) {
                 return Err(invalid(format!(
                     "pwm{pwm} is manual and has no recorded firmware mode"
                 )));
             }
         }
-        if next.firmware_enable != state.firmware_enable {
+        if modes != state.firmware_enable {
+            let mut next = state.clone();
+            next.firmware_enable = modes;
             if let Some(error) = self.save(&next) {
                 return Err(io::Error::other(format!(
                     "cannot save the firmware fan modes: {error}"
@@ -170,9 +171,12 @@ impl Daemon {
     /// Confirm (or, with `None`, unconfirm) what is connected to an output. The board
     /// profile's own answer cannot be overridden.
     pub fn set_fan_role(&self, pwm: u8, role: Option<FanRole>) -> io::Result<FanSetup> {
-        self.sync_fan_hardware();
         let hardware = fan_hardware()?;
-        if !hardware.pwms.contains(&pwm) {
+        if !hardware
+            .pwm_channels
+            .iter()
+            .any(|channel| channel.channel == pwm)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("pwm{pwm} is not exposed by the kernel"),
@@ -187,6 +191,7 @@ impl Daemon {
                 "pwm{pwm} is described by the board profile and cannot be changed"
             )));
         }
+        let identity = fingerprint(&hardware);
         {
             let _serialize = lock(&self.cpu);
             if self.probing.load(Ordering::SeqCst) {
@@ -194,6 +199,7 @@ impl Daemon {
             }
             let mut state = lock(&self.state);
             let mut next = state.clone();
+            next.bind_fan_hardware(&identity);
             match role {
                 Some(role) => next.fan_roles.insert(pwm, role),
                 None => next.fan_roles.remove(&pwm),
@@ -213,14 +219,35 @@ impl Daemon {
     /// it starts the detection in the background and returns at once.
     pub fn detect_fans(self: &Arc<Self>, execute: bool) -> io::Result<FanDetectResult> {
         let _serialize = lock(&self.cpu);
-        self.sync_fan_hardware();
+        if execute && self.probing.load(Ordering::SeqCst) {
+            return Err(invalid("fan detection is already running"));
+        }
         let hardware = fan_hardware()?;
-        let roles = self.roles();
+        self.detect_on(&hardware, &fingerprint(&hardware), execute)
+    }
+
+    /// Preview the same roles and observations an actual run would see, without
+    /// invalidating knowledge saved for another machine until execution.
+    fn detect_on(
+        self: &Arc<Self>,
+        hardware: &fan_hwmon::FanController,
+        identity: &str,
+        execute: bool,
+    ) -> io::Result<FanDetectResult> {
+        let confirmed = {
+            let state = lock(&self.state);
+            if state.fan_fingerprint.as_deref() == Some(identity) {
+                state.fan_roles.clone()
+            } else {
+                BTreeMap::new()
+            }
+        };
+        let roles = fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed);
         let cfg = ProbeConfig::default();
-        let mut io = SysfsIo { daemon: self };
         let (mut plan, mut run) = (Vec::new(), Vec::new());
-        for pwm in hardware.pwms {
-            let baseline = io.duty_percent(pwm).unwrap_or(0);
+        for channel in &hardware.pwm_channels {
+            let pwm = channel.channel;
+            let baseline = percent(channel.duty);
             if roles
                 .get(&pwm)
                 .is_some_and(|(role, _)| *role == FanRole::Pump)
@@ -234,7 +261,7 @@ impl Daemon {
                 continue;
             }
             run.push(pwm);
-            let reason = if io.enable(pwm).is_ok_and(|mode| mode == 1) {
+            let reason = if channel.enable == 1 {
                 Some("another program controls it manually".to_owned())
             } else if baseline >= FULL_SPEED_PERCENT {
                 Some(format!(
@@ -261,11 +288,9 @@ impl Daemon {
         if !execute {
             return Ok(result);
         }
+        self.bind_hardware(identity);
         {
             let mut detection = lock(&self.detect);
-            if self.probing.load(Ordering::SeqCst) {
-                return Err(invalid("fan detection is already running"));
-            }
             *detection = FanDetection {
                 state: DetectState::Running,
                 pwm: None,
@@ -283,62 +308,87 @@ impl Daemon {
         Ok(result)
     }
 
-    /// Reset the fans to the system defaults: every saved preset is deleted and the fans go
-    /// back to firmware control. With `everything`, the detection result and the confirmed
-    /// roles are forgotten as well. The board profile and the configuration file stay.
+    /// Remove user overrides and select the configuration's plan. Preview and execute
+    /// use the same resolution, including the remaining pump assignments.
     pub fn reset_fans(&self, execute: bool, everything: bool) -> io::Result<FanResetResult> {
         let _serialize = lock(&self.cpu);
         if self.probing.load(Ordering::SeqCst) {
             return Err(invalid("fan detection is running; wait for it to finish"));
         }
-        let removed: Vec<String> = lock(&self.state).user_fan_presets.keys().cloned().collect();
+        let (removed_presets, mut profile, confirmed) = {
+            let state = lock(&self.state);
+            (
+                state.user_fan_presets.keys().cloned().collect(),
+                state.profile.clone(),
+                if everything {
+                    BTreeMap::new()
+                } else {
+                    state.fan_roles.clone()
+                },
+            )
+        };
+        if let Some(custom) = profile.as_mut().and_then(|profile| profile.custom.as_mut())
+            && custom
+                .fan_preset
+                .as_ref()
+                .is_some_and(|name| !self.config.fan_presets.contains_key(name))
+        {
+            custom.fan_preset = None;
+        }
+        let mut plan = match &profile {
+            Some(profile) => {
+                cpu_profile::resolve(
+                    profile.mode,
+                    profile.custom.as_ref(),
+                    &self.config.fan_presets,
+                    &self.config.fan_curves,
+                )?
+                .fan
+            }
+            None => FanPlan::resolve(None, &self.config.fan_presets, &self.config.fan_curves),
+        };
+        let roles = fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed);
+        let pumps: Vec<_> = roles
+            .into_iter()
+            .filter_map(|(channel, (role, _))| (role == FanRole::Pump).then_some(channel))
+            .collect();
+        Self::exclude_pump_channels(&mut plan, &pumps);
         let mut result = FanResetResult {
             executed: execute,
-            removed_presets: removed,
+            removed_presets,
             cleared_knowledge: everything,
+            fan: Some(plan.clone()),
+            curve_channels: plan.curves.iter().map(|curve| curve.channel).collect(),
             released: Vec::new(),
             release_errors: Vec::new(),
         };
         if !execute {
             return Ok(result);
         }
-        {
+        let recorded: Vec<u8> = {
             let mut state = lock(&self.state);
             let mut next = state.clone();
             next.user_fan_presets.clear();
+            next.profile = profile;
             if everything {
                 next.fan_map = None;
                 next.fan_roles.clear();
-            }
-            // A custom profile must not point at a preset that no longer exists.
-            if let Some(custom) = next
-                .profile
-                .as_mut()
-                .and_then(|profile| profile.custom.as_mut())
-                && custom
-                    .fan_preset
-                    .as_ref()
-                    .is_some_and(|name| !self.config.fan_presets.contains_key(name))
-            {
-                custom.fan_preset = None;
             }
             if let Some(error) = self.save(&next) {
                 return Err(io::Error::other(format!("cannot save the reset: {error}")));
             }
             *state = next;
+            state.firmware_enable.keys().copied().collect()
+        };
+        if everything {
+            *lock(&self.detect) = FanDetection::idle();
         }
-        self.refresh_fan_plan();
-        // Outputs the daemon has taken over and no curve drives any more go back to firmware
-        // at once; the fan loop releases the rest within one interval.
-        let driven: Vec<u8> = self
-            .fan_plan()
-            .1
-            .curves
-            .iter()
-            .map(|curve| curve.channel)
-            .collect();
-        let recorded: Vec<u8> = lock(&self.state).firmware_enable.keys().copied().collect();
-        for pwm in recorded.into_iter().filter(|pwm| !driven.contains(pwm)) {
+        self.select_fan_plan(plan);
+        // The fan loop continues to own channels selected by the system plan.
+        for pwm in recorded
+            .into_iter()
+            .filter(|pwm| !result.curve_channels.contains(pwm))
+        {
             match self.release_channel(pwm) {
                 Ok(()) => {
                     self.track_release(pwm, Ok(()));
@@ -348,6 +398,13 @@ impl Daemon {
                     self.track_release(pwm, Err(io::Error::other(error.to_string())));
                     result.release_errors.push(format!("pwm{pwm}: {error}"));
                 }
+            }
+            // Do not keep reporting an active curve until the next iteration.
+            // fan_statuses overlays any failed handoffs with ReleasePending.
+            if let Some(status) = lock(&self.fans).iter_mut().find(|fan| fan.channel == pwm) {
+                status.state = FanState::Released {
+                    reason: "fan reset".into(),
+                };
             }
         }
         Ok(result)
@@ -433,4 +490,139 @@ fn run_detection(daemon: &Arc<Daemon>, pwms: &[u8]) {
     eprintln!("fans: detection finished: {:?}", detection.message);
     *lock(&daemon.detect) = detection;
     daemon.probing.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astracore_core::{
+        cpu_profile::{Custom, Mode},
+        fan_curve::FanCurve,
+        service::{ProfileState, ServiceConfig, State},
+        telemetry::Sampler,
+    };
+
+    fn curve(channel: u8) -> FanCurve {
+        serde_json::from_value(serde_json::json!({
+            "channel":channel, "sensor":{"chip":"k10temp","label":"Tctl"},
+            "points":[{"celsius":40,"percent":50},{"celsius":80,"percent":100}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reset_previews_and_applies_configured_defaults_without_claiming_firmware() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            state_file: dir.path().join("state.json"),
+            fan_curves: vec![curve(1)],
+            ..ServiceConfig::default()
+        };
+        let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+        let mut original = State::default();
+        original
+            .user_fan_presets
+            .insert("quiet".into(), vec![curve(2)]);
+        original.profile = Some(ProfileState {
+            mode: Mode::Custom,
+            custom: Some(Custom {
+                fan_preset: Some("quiet".into()),
+                ..Custom::default()
+            }),
+        });
+        original.fan_roles.insert(2, FanRole::Fan);
+        *lock(&daemon.state) = original.clone();
+        lock(&daemon.detect).state = DetectState::Finished;
+
+        let preview = daemon.reset_fans(false, true).unwrap();
+        assert_eq!(preview.curve_channels, [1]);
+        assert_eq!(preview.removed_presets, ["quiet"]);
+        assert!(!preview.fan.as_ref().unwrap().firmware);
+        assert_eq!(*lock(&daemon.state), original);
+        assert!(!daemon.config.state_file.exists());
+        let result = daemon.reset_fans(true, true).unwrap();
+        assert_eq!(result.fan, preview.fan);
+        assert_eq!(result.fan, Some(daemon.fan_plan().1));
+        assert!(result.released.is_empty());
+        assert_eq!(*lock(&daemon.detect), FanDetection::idle());
+        let saved = State::load(&daemon.config.state_file).unwrap();
+        assert!(saved.user_fan_presets.is_empty());
+        assert!(saved.fan_roles.is_empty());
+        assert!(saved.profile.unwrap().custom.unwrap().fan_preset.is_none());
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["curve_channels"][0], 1);
+        assert_eq!(wire["fan"]["firmware"], false);
+    }
+
+    #[test]
+    fn reset_keeps_configured_presets_but_excludes_pumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServiceConfig {
+            state_file: dir.path().join("state.json"),
+            ..ServiceConfig::default()
+        };
+        config
+            .fan_presets
+            .insert("silent".into(), vec![curve(1), curve(2)]);
+        let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+        {
+            let mut state = lock(&daemon.state);
+            state.profile = Some(ProfileState {
+                mode: Mode::Silent,
+                custom: None,
+            });
+            state
+                .user_fan_presets
+                .insert("silent".into(), vec![curve(3)]);
+            state.fan_roles.insert(2, FanRole::Pump);
+        }
+        let preview = daemon.reset_fans(false, false).unwrap();
+        let result = daemon.reset_fans(true, false).unwrap();
+        assert_eq!(preview.fan, result.fan);
+        assert_eq!(result.curve_channels, [1]);
+        assert_eq!(result.fan.unwrap().preset.as_deref(), Some("silent"));
+        assert_eq!(lock(&daemon.state).fan_roles.get(&2), Some(&FanRole::Pump));
+    }
+
+    #[test]
+    fn reset_without_configured_curves_selects_firmware() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            state_file: dir.path().join("state.json"),
+            ..ServiceConfig::default()
+        };
+        let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+        let result = daemon.reset_fans(true, false).unwrap();
+        assert!(result.fan.unwrap().firmware);
+        assert!(result.curve_channels.is_empty());
+    }
+
+    #[test]
+    fn detection_preview_uses_only_roles_for_the_current_board_and_never_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            state_file: dir.path().join("state.json"),
+            ..ServiceConfig::default()
+        };
+        let daemon = Arc::new(Daemon::new(config, Sampler::without_board_profile()).unwrap());
+        let mut original = State::default();
+        original.bind_fan_hardware("old");
+        original.fan_roles.insert(1, FanRole::Pump);
+        *lock(&daemon.state) = original.clone();
+        let hardware = fan_hwmon::FanController {
+            name: "nct6799".into(),
+            sysfs_path: dir.path().to_owned(),
+            fan_speeds: vec![],
+            pwm_channels: vec![fan_hwmon::PwmChannel {
+                channel: 1,
+                duty: 100,
+                enable: 5,
+                mode: None,
+            }],
+        };
+        assert!(!daemon.detect_on(&hardware, "old", false).unwrap().plan[0].will_test);
+        assert!(daemon.detect_on(&hardware, "new", false).unwrap().plan[0].will_test);
+        assert!(!daemon.config.state_file.exists());
+        assert_eq!(*lock(&daemon.state), original);
+    }
 }

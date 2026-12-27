@@ -11,7 +11,6 @@ mod server;
 mod signals;
 
 use astracore_core::{
-    fan_map,
     service::{DEFAULT_CONFIG, DEFAULT_STATE, LEGACY_STATE, ServiceConfig, State, carry_over},
     telemetry::Sampler,
 };
@@ -63,8 +62,7 @@ fn run(args: Args) -> io::Result<()> {
             return Ok(());
         }
         let hardware = fan_presets::fan_hardware()?;
-        let board = astracore_discovery::discover_board().ok();
-        let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
+        let fingerprint = fan_presets::fingerprint(&hardware);
         if state.fan_fingerprint.as_deref() != Some(&fingerprint) {
             eprintln!("fans: skipping emergency restore for a different hardware fingerprint");
             return Ok(());

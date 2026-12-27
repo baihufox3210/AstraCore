@@ -2,7 +2,7 @@
 //! Field names are part of the wire format; GUIs deserialize these same types.
 use super::{FanKind, FanRole, GpuReading, RoleSource};
 use crate::{
-    cpu_profile::{Custom, FanPlan, Mode, Profile},
+    cpu_profile::{Custom, FanPlan, Mode, Profile, Settings},
     fan_curve::FanCurve,
     fan_map::ProbedChannel,
     lighting::{Availability, EffectInfo, TargetKind},
@@ -84,7 +84,7 @@ pub enum FanState {
     ReleasePending {
         reason: String,
     },
-    /// Control was returned to firmware; the curve stays off until the daemon restarts.
+    /// Firmware control during a pause, or after failure until the plan changes or astrad restarts.
     Released {
         reason: String,
     },
@@ -133,9 +133,14 @@ pub struct CpuSummary {
 impl CpuSummary {
     /// Whether the observed state equals `profile`'s CPU settings.
     pub fn matches(&self, profile: &Profile) -> bool {
-        self.governor.as_deref() == Some(profile.cpu.governor.as_str())
-            && self.epp.as_deref() == Some(profile.cpu.epp.as_str())
-            && self.boost == Some(profile.cpu.boost)
+        self.matches_settings(&profile.cpu)
+    }
+
+    /// Check CPU state without resolving fan presets or probing fan hardware.
+    pub fn matches_settings(&self, settings: &Settings) -> bool {
+        self.governor.as_deref() == Some(settings.governor.as_str())
+            && self.epp.as_deref() == Some(settings.epp.as_str())
+            && self.boost == Some(settings.boost)
     }
 }
 
@@ -309,9 +314,16 @@ pub struct FanDetectResult {
     pub detection: FanDetection,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FanResetResult {
     pub executed: bool,
+    /// Selected system defaults after the reset, or the projected defaults in a preview.
+    /// Older daemons do not report the plan.
+    #[serde(default)]
+    pub fan: Option<FanPlan>,
+    /// Outputs selected by the system curves. FanPlan omits curve definitions on the wire.
+    #[serde(default)]
+    pub curve_channels: Vec<u8>,
     /// Saved presets that were (or would be) deleted.
     pub removed_presets: Vec<String>,
     /// The detection result and roles were (or would be) forgotten too.
