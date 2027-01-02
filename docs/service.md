@@ -193,10 +193,13 @@ adds names, pump marks and voltages when the DMI board name matches exactly.
 two headers) without a profile. `astra fans detect` previews it; `--execute` starts it in
 astrad. Every output that is not a pump is raised in turn (never lowered), watched for
 12 seconds and restored, about 25 seconds per output. It skips outputs the firmware already
-runs near full speed (a pump is often run that way) and outputs another program controls,
-stops (keeping earlier results) and restores at 85 °C or when the temperature cannot be read, and the fan loop hands
-its curves back while it runs. The result is saved and shown in `fans presets` and the
-telemetry (`shares_pwm_with`, the `pwm` of each header).
+runs near full speed (a pump is often run that way) and outputs another program controls.
+An output astrad drives itself is handed back first and then tested like the others; the
+preview marks it (`driven_by_astrad` in JSON), and it is still skipped if the firmware then
+runs it near full speed. Detection stops (keeping earlier results) and restores at 85 °C or
+when the temperature cannot be read, and the fan loop hands its curves back while it runs.
+The result is saved and shown in `fans presets` and the telemetry (`shares_pwm_with`, the
+`pwm` of each header).
 
 **Roles.** An output can only be given a curve once it is known to be a fan. The board
 profile says so for a known board (and cannot be overridden). On any other machine the user
@@ -211,7 +214,8 @@ default; any other chip whose mode was not recorded is refused rather than guess
 
 **Other hardware.** The state file carries a fingerprint of the board and fan chip. If it
 turns up on a different machine, the recorded roles, detection result and firmware modes are
-dropped at start (they could be wrong there); saved presets are kept. They are not applied
+dropped at start, or when an output is first taken over if the fan chip's driver loads later
+(they could be wrong there); saved presets are kept. They are not applied
 (`fans presets` says why) until their outputs are confirmed as fans on the new machine.
 
 **Permanence.** Saved presets live in `/var/lib/astracore/state.json`. They never expire, are

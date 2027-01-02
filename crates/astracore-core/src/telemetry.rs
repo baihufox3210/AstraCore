@@ -10,7 +10,10 @@ use crate::{
         PwmControl, PwmReading, Telemetry,
     },
 };
-use astracore_backends::{cpu_pstate, fan_hwmon, nvidia_nvml::Nvml};
+use astracore_backends::{
+    cpu_pstate, fan_hwmon,
+    nvidia_nvml::{Nvml, SlowReading},
+};
 use astracore_discovery::sysfs;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +27,9 @@ use std::{
 const MIN_POWER_WINDOW: Duration = Duration::from_secs(1);
 /// Bound the cost of concurrent displays without sampling when nobody is watching.
 const TELEMETRY_WINDOW: Duration = Duration::from_millis(500);
+/// GPU fans and the GPU's maximum clock are read no more often than this. The NVIDIA driver
+/// spends milliseconds of CPU time on each of them, together nearly all of a whole sample.
+const SLOW_GPU_WINDOW: Duration = Duration::from_secs(3);
 
 impl From<&io::Result<cpu_pstate::CpuState>> for CpuSummary {
     fn from(state: &io::Result<cpu_pstate::CpuState>) -> Self {
@@ -442,6 +448,28 @@ impl NvmlSession {
     }
 }
 
+/// The last slow readings of each GPU, by its index.
+#[derive(Default)]
+struct SlowGpuReadings(BTreeMap<u32, (Instant, SlowReading)>);
+
+impl SlowGpuReadings {
+    fn get(&mut self, now: Instant, gpu: u32, read: impl FnOnce() -> SlowReading) -> SlowReading {
+        if let Some((at, reading)) = self.0.get(&gpu)
+            && now.duration_since(*at) < SLOW_GPU_WINDOW
+        {
+            return reading.clone();
+        }
+        let reading = read();
+        if reading == SlowReading::default() {
+            // The GPU did not answer at all; that may be over by the next sample.
+            self.0.remove(&gpu);
+        } else {
+            self.0.insert(gpu, (now, reading.clone()));
+        }
+        reading
+    }
+}
+
 /// All state carried between telemetry samples. The daemon keeps one for its lifetime;
 /// a one-shot reader gets no power or load until the second sample.
 pub struct Sampler {
@@ -453,6 +481,7 @@ pub struct Sampler {
     wiring: BTreeMap<u8, u8>,
     profile: Option<BoardProfile>,
     nvml: NvmlSession,
+    slow_gpu: SlowGpuReadings,
     recent: Option<(Instant, Telemetry)>,
 }
 
@@ -483,6 +512,7 @@ impl Sampler {
             wiring: BTreeMap::new(),
             profile,
             nvml: NvmlSession::New,
+            slow_gpu: SlowGpuReadings::default(),
             recent: None,
         }
     }
@@ -563,8 +593,9 @@ impl Sampler {
         reading
     }
 
-    /// Take every reading. Unavailable sources are left empty and listed in `errors`;
-    /// the caller fills in profile and fan-curve fields.
+    /// Take every reading; only the GPU's fans and maximum clock may be up to 3 s old.
+    /// Unavailable sources are left empty and listed in `errors`; the caller fills in
+    /// profile and fan-curve fields.
     pub fn read(&mut self) -> Telemetry {
         self.invalidate();
         let mut errors = Vec::new();
@@ -584,8 +615,16 @@ impl Sampler {
             &mut self.seen,
             &controllers,
         );
-        let (gpus, gpu_error) = match self.nvml.get(Instant::now(), Nvml::open) {
-            Ok(nvml) => (nvml.read(), None),
+        let now = Instant::now();
+        let (gpus, gpu_error) = match self.nvml.get(now, Nvml::open) {
+            Ok(nvml) => {
+                let mut gpus = nvml.read();
+                for gpu in &mut gpus {
+                    let index = gpu.index;
+                    gpu.set_slow(self.slow_gpu.get(now, index, || nvml.read_slow(index)));
+                }
+                (gpus, None)
+            }
             Err(reason) => (Vec::new(), Some(reason.to_owned())),
         };
         Telemetry {
@@ -624,6 +663,7 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::ipc::GpuFan;
 
     #[test]
     fn power_handles_wrap_and_rounds() {
@@ -803,6 +843,47 @@ mod tests {
             assert_eq!(attempts, expected);
             assert_eq!(reason, format!("unavailable {expected}"));
         }
+    }
+
+    #[test]
+    fn slow_gpu_readings_are_taken_once_per_window_for_each_gpu() {
+        let mut cache = SlowGpuReadings::default();
+        let start = Instant::now();
+        let reading = |rpm| SlowReading {
+            max_graphics_clock_mhz: Some(3100),
+            fans: vec![GpuFan {
+                index: 0,
+                percent: Some(30),
+                target_percent: Some(30),
+                rpm: Some(rpm),
+            }],
+        };
+        let just_before = start + SLOW_GPU_WINDOW - Duration::from_millis(1);
+        assert_eq!(cache.get(start, 0, || reading(900)), reading(900));
+        assert_eq!(
+            cache.get(just_before, 0, || panic!("read again too early")),
+            reading(900)
+        );
+        assert_eq!(cache.get(just_before, 1, || reading(1200)), reading(1200));
+        let later = start + SLOW_GPU_WINDOW;
+        assert_eq!(cache.get(later, 0, || reading(950)), reading(950));
+        assert_eq!(
+            cache.get(later, 1, || panic!("its window is not over")),
+            reading(1200)
+        );
+
+        // A failed read is neither kept nor hidden behind the reading before it.
+        let failed = later + SLOW_GPU_WINDOW;
+        let nothing = SlowReading::default();
+        assert_eq!(cache.get(failed, 0, SlowReading::default), nothing);
+        assert_eq!(cache.get(failed, 0, || reading(960)), reading(960));
+        // A GPU without fans is not asked every time either.
+        let fanless = SlowReading {
+            fans: Vec::new(),
+            ..reading(0)
+        };
+        assert_eq!(cache.get(failed, 2, || fanless.clone()), fanless);
+        assert_eq!(cache.get(failed, 2, || panic!("asked again")), fanless);
     }
 
     #[test]

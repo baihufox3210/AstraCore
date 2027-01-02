@@ -20,13 +20,16 @@ use astracore_core::{
 };
 use astracore_discovery::sysfs;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Logged when binding the state to this machine discarded something.
+const OTHER_HARDWARE: &str = "fans: this state file belongs to other hardware; roles and detection results were discarded, saved presets kept";
 
 /// How long detection waits for the fan loop to hand its curves back before it starts. The
 /// loop notices within one interval; the second one leaves room to retry a failed release,
@@ -112,9 +115,7 @@ impl Daemon {
             return;
         }
         if state.bind_fan_hardware(identity) {
-            eprintln!(
-                "fans: this state file belongs to other hardware; roles and detection results were discarded, saved presets kept"
-            );
+            eprintln!("{OTHER_HARDWARE}");
         }
         if let Some(error) = self.save(&state) {
             eprintln!("fans: cannot save the hardware fingerprint: {error}");
@@ -130,12 +131,39 @@ impl Daemon {
     /// be restored exactly. An output that is already under manual control has no mode to
     /// remember and is left unrecorded.
     pub(crate) fn record_firmware_modes(&self, pwms: &[u8]) -> io::Result<()> {
-        let observed = pwms
-            .iter()
-            .map(|&pwm| fan_hwmon::current_enable(hwmon_root(), pwm).map(|mode| (pwm, mode)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let mut modes = lock(&self.state).firmware_enable.clone();
-        for (pwm, mode) in observed {
+        let hardware = fan_hardware()?;
+        self.record_modes_on(&hardware, &fingerprint(&hardware), pwms)
+    }
+
+    /// The fingerprint is saved together with the modes: the chip's driver may have loaded
+    /// after astrad started, and `--release-fans` only trusts modes recorded for the machine
+    /// it runs on.
+    fn record_modes_on(
+        &self,
+        hardware: &fan_hwmon::FanController,
+        identity: &str,
+        pwms: &[u8],
+    ) -> io::Result<()> {
+        let mut modes = {
+            let state = lock(&self.state);
+            if state.fan_fingerprint.as_deref() == Some(identity) {
+                state.firmware_enable.clone()
+            } else {
+                BTreeMap::new()
+            }
+        };
+        for &pwm in pwms {
+            let mode = hardware
+                .pwm_channels
+                .iter()
+                .find(|channel| channel.channel == pwm)
+                .map(|channel| channel.enable)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("pwm{pwm} is not exposed by the kernel"),
+                    )
+                })?;
             if mode != 1 {
                 modes.insert(pwm, mode);
             } else if !modes.contains_key(&pwm) {
@@ -146,10 +174,18 @@ impl Daemon {
         }
         // Not kept in memory when saving fails, or the next attempt would take the output
         // over although its mode is not on disk for `--release-fans`.
-        self.update_state(|state| state.firmware_enable = modes)
-            .map_err(|error| {
-                io::Error::other(format!("cannot save the firmware fan modes: {error}"))
-            })
+        let mut discarded = false;
+        self.update_state(|state| {
+            discarded = state.bind_fan_hardware(identity);
+            state.firmware_enable = modes;
+        })
+        .map_err(|error| {
+            io::Error::other(format!("cannot save the firmware fan modes: {error}"))
+        })?;
+        if discarded {
+            eprintln!("{OTHER_HARDWARE}");
+        }
+        Ok(())
     }
 
     pub(crate) fn firmware_enable(&self, pwm: u8) -> Option<u8> {
@@ -223,6 +259,24 @@ impl Daemon {
         self.detect_on(&hardware, &fingerprint(&hardware), execute)
     }
 
+    /// Outputs astrad itself has under manual control: a running curve, a failed release
+    /// that is being retried, or the one detection is raising now. They are all handed back
+    /// before an output is tested.
+    fn driven_pwms(&self) -> BTreeSet<u8> {
+        let tested = lock(&self.detect).pwm;
+        self.fan_statuses()
+            .into_iter()
+            .filter(|fan| {
+                matches!(
+                    fan.state,
+                    FanState::Active { .. } | FanState::ReleasePending { .. }
+                )
+            })
+            .map(|fan| fan.channel)
+            .chain(tested)
+            .collect()
+    }
+
     /// Preview the same roles and observations an actual run would see, without
     /// invalidating knowledge saved for another machine until execution.
     fn detect_on(
@@ -240,11 +294,13 @@ impl Daemon {
             }
         };
         let roles = fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed);
+        let driven = self.driven_pwms();
         let cfg = ProbeConfig::default();
         let (mut plan, mut run) = (Vec::new(), Vec::new());
         for channel in &hardware.pwm_channels {
             let pwm = channel.channel;
             let baseline = percent(channel.duty);
+            let driven_by_astrad = channel.enable == 1 && driven.contains(&pwm);
             if roles
                 .get(&pwm)
                 .is_some_and(|(role, _)| *role == FanRole::Pump)
@@ -252,13 +308,17 @@ impl Daemon {
                 plan.push(DetectPlanItem {
                     pwm,
                     baseline_percent: baseline,
+                    driven_by_astrad,
                     will_test: false,
                     reason: Some("a pump; it is never raised".to_owned()),
                 });
                 continue;
             }
             run.push(pwm);
-            let reason = if channel.enable == 1 {
+            let reason = if driven_by_astrad {
+                // The duty is astrad's, so it says nothing about the firmware's.
+                None
+            } else if channel.enable == 1 {
                 Some("another program controls it manually".to_owned())
             } else if baseline >= FULL_SPEED_PERCENT {
                 Some(format!(
@@ -270,6 +330,7 @@ impl Daemon {
             plan.push(DetectPlanItem {
                 pwm,
                 baseline_percent: baseline,
+                driven_by_astrad,
                 will_test: reason.is_none(),
                 reason,
             });
@@ -499,7 +560,7 @@ mod tests {
     use astracore_core::{
         cpu_profile::{Custom, Mode},
         fan_curve::FanCurve,
-        service::{ProfileState, ServiceConfig, State},
+        service::{ProfileState, ServiceConfig, State, ipc::FanStatus},
         telemetry::Sampler,
     };
 
@@ -625,6 +686,126 @@ mod tests {
         assert!(daemon.detect_on(&hardware, "new", false).unwrap().plan[0].will_test);
         assert!(!daemon.config.state_file.exists());
         assert_eq!(*lock(&daemon.state), original);
+    }
+
+    fn chip(channels: &[(u8, u8, u8)]) -> fan_hwmon::FanController {
+        fan_hwmon::FanController {
+            name: "nct6799".into(),
+            sysfs_path: "/nonexistent".into(),
+            fan_speeds: vec![],
+            pwm_channels: channels
+                .iter()
+                .map(|&(channel, duty, enable)| fan_hwmon::PwmChannel {
+                    channel,
+                    duty,
+                    enable,
+                    mode: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn detection_preview_tests_outputs_astrad_itself_controls() {
+        let (daemon, _directory) = crate::daemon::tests::daemon("preview-own");
+        let daemon = Arc::new(daemon);
+        let status = |channel, state| FanStatus {
+            channel,
+            sensor: "k10temp/Tctl".into(),
+            state,
+        };
+        let active = || FanState::Active {
+            celsius: 50.0,
+            percent: 40,
+        };
+        *lock(&daemon.fans) = vec![
+            status(1, active()),
+            status(2, active()),
+            status(
+                3,
+                FanState::Released {
+                    reason: "write failed".into(),
+                },
+            ),
+            status(7, active()),
+        ];
+        daemon.track_release(4, &Err(io::Error::other("write failed")));
+        // 1: a curve. 2: a curve at full speed. 3: its curve stopped and something else took
+        // it. 4: held at full speed until its release succeeds. 5: another program. 6: the
+        // firmware. 7: back under firmware control, at full speed.
+        let hardware = chip(&[
+            (1, 105, 1),
+            (2, 255, 1),
+            (3, 105, 1),
+            (4, 255, 1),
+            (5, 105, 1),
+            (6, 105, 5),
+            (7, 255, 5),
+        ]);
+        let result = daemon.detect_on(&hardware, "x", false).unwrap();
+        let seen: Vec<_> = result
+            .plan
+            .iter()
+            .map(|item| (item.pwm, item.driven_by_astrad, item.will_test))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, true, true),
+                (2, true, true),
+                (3, false, false),
+                (4, true, true),
+                (5, false, false),
+                (6, false, true),
+                (7, false, false),
+            ]
+        );
+        for item in &result.plan {
+            assert_eq!(item.reason.is_none(), item.will_test, "pwm{}", item.pwm);
+        }
+        assert_eq!(result.estimated_seconds, 4 * 24);
+
+        // The output detection is raising right now is not another program's either.
+        lock(&daemon.detect).pwm = Some(5);
+        let result = daemon.detect_on(&hardware, "x", false).unwrap();
+        assert!(result.plan[4].driven_by_astrad && result.plan[4].will_test);
+    }
+
+    #[test]
+    fn firmware_modes_are_saved_with_the_fingerprint_of_their_machine() {
+        let (daemon, _directory) = crate::daemon::tests::daemon("bind-modes");
+        let saved = || State::load(&daemon.config.state_file).unwrap();
+        // The fan driver loaded after astrad started, so nothing was bound at start.
+        assert_eq!(lock(&daemon.state).fan_fingerprint, None);
+        let hardware = chip(&[(1, 100, 5), (2, 100, 1)]);
+        daemon.record_modes_on(&hardware, "here", &[1]).unwrap();
+        // `--release-fans` compares this before it restores anything.
+        assert_eq!(saved().fan_fingerprint.as_deref(), Some("here"));
+        assert_eq!(saved().firmware_enable, BTreeMap::from([(1, 5)]));
+
+        // Later modes are added, and an output under astrad's control keeps its own.
+        daemon
+            .update_state(|s| _ = s.fan_roles.insert(1, FanRole::Fan))
+            .unwrap();
+        let hardware = chip(&[(1, 100, 1), (2, 100, 1), (3, 100, 4)]);
+        daemon.record_modes_on(&hardware, "here", &[1, 3]).unwrap();
+        assert_eq!(saved().firmware_enable, BTreeMap::from([(1, 5), (3, 4)]));
+        assert_eq!(saved().fan_roles.len(), 1);
+
+        // Nothing changes when an output cannot be recorded.
+        let before = (saved(), lock(&daemon.state).clone());
+        assert!(daemon.record_modes_on(&hardware, "here", &[2]).is_err());
+        let error = daemon.record_modes_on(&hardware, "here", &[9]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // Least of all with a mode that was recorded on another machine.
+        assert!(daemon.record_modes_on(&hardware, "there", &[1]).is_err());
+        assert_eq!((saved(), lock(&daemon.state).clone()), before);
+
+        // The modes and roles of another machine are replaced, not mixed.
+        daemon.record_modes_on(&hardware, "there", &[3]).unwrap();
+        assert_eq!(saved().fan_fingerprint.as_deref(), Some("there"));
+        assert_eq!(saved().firmware_enable, BTreeMap::from([(3, 4)]));
+        assert!(saved().fan_roles.is_empty());
     }
 
     #[test]
