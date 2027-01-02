@@ -25,6 +25,7 @@ StateDirectoryMode=0700
 # (read-only /sys), PrivateDevices, DevicePolicy/DeviceAllow and ProtectClock (both turn
 # device access into an allow list). ProtectHome stays read-only, not yes: the lighting
 # configuration in ~/.config and lianli-daemon's socket in /run/user are read.
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -41,7 +42,9 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-CapabilityBoundingSet=~CAP_SYS_PTRACE CAP_SYS_BOOT CAP_SYS_TIME CAP_MKNOD CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_MODULE CAP_AUDIT_CONTROL CAP_AUDIT_WRITE CAP_LINUX_IMMUTABLE CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_SETPCAP CAP_SYSLOG CAP_WAKE_ALARM
+# chown the socket, traverse private home directories, access devices and
+# support drivers that check administrative or raw hardware capabilities.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN CAP_SYS_RAWIO
 
 [Install]
 WantedBy=multi-user.target

@@ -153,7 +153,7 @@ pub fn list(socket: &Path, json: bool) -> CliResult {
         describe_channel(channel);
     }
     if setup.presets.is_empty() {
-        println!("No fan presets; fans stay under firmware control");
+        println!("No named fan presets");
     }
     for preset in &setup.presets {
         describe_preset(preset, setup.active_preset.as_deref());
@@ -305,7 +305,7 @@ pub fn role(socket: &Path, pwm: u8, role: RoleArg) -> CliResult {
     Ok(())
 }
 
-pub fn reset(socket: &Path, execute: bool, everything: bool) -> CliResult {
+pub fn reset(socket: &Path, execute: bool, everything: bool, json: bool) -> CliResult {
     let result: FanResetResult = ipc::call(
         socket,
         &Request::ResetFans {
@@ -313,31 +313,70 @@ pub fn reset(socket: &Path, execute: bool, everything: bool) -> CliResult {
             everything,
         },
     )?;
-    if result.removed_presets.is_empty() {
-        println!("No saved presets");
+    render_reset(&mut std::io::stdout().lock(), &result, json)
+}
+
+fn render_reset(out: &mut impl std::io::Write, result: &FanResetResult, json: bool) -> CliResult {
+    if json {
+        write_json(out, serde_json::to_value(result)?)?;
     } else {
-        println!("Saved presets: {}", result.removed_presets.join(", "));
+        if !result.executed {
+            writeln!(
+                out,
+                "Preview only. Add --execute to reset saved fan settings."
+            )?;
+        }
+        if result.removed_presets.is_empty() {
+            writeln!(out, "No saved presets")?;
+        } else {
+            let action = if result.executed {
+                "Deleted"
+            } else {
+                "Would delete"
+            };
+            writeln!(
+                out,
+                "{action} saved presets {}",
+                result.removed_presets.join(", ")
+            )?;
+        }
+        if result.cleared_knowledge {
+            let action = if result.executed {
+                "Cleared"
+            } else {
+                "Would clear"
+            };
+            writeln!(out, "{action} detection results and confirmed roles")?;
+        }
+        match &result.fan {
+            Some(plan) => {
+                writeln!(
+                    out,
+                    "Fan plan after reset: {}",
+                    super::profile::describe_fan(plan)
+                )?;
+                if !result.curve_channels.is_empty() {
+                    let outputs: Vec<_> = result
+                        .curve_channels
+                        .iter()
+                        .map(|p| format!("pwm{p}"))
+                        .collect();
+                    writeln!(out, "Configured curve outputs: {}", outputs.join(", "))?;
+                }
+            }
+            None => writeln!(out, "This daemon did not report the fan plan after reset")?,
+        }
+        if !result.released.is_empty() {
+            let outputs: Vec<_> = result.released.iter().map(|p| format!("pwm{p}")).collect();
+            writeln!(out, "Returned to firmware control: {}", outputs.join(", "))?;
+        }
     }
-    if everything {
-        println!("The detection result and the confirmed roles are forgotten as well");
-    }
-    if !result.executed {
-        println!("Preview only; --execute deletes them and returns the fans to firmware control");
-        return Ok(());
-    }
-    for error in &result.release_errors {
-        eprintln!("warning: could not hand back {error}");
-    }
-    if !result.release_errors.is_empty() {
-        println!("Saved presets were deleted, but not every fan could be handed back to firmware");
-    } else if result.released.is_empty() {
-        println!("Reset done; the fans are under firmware control");
-    } else {
-        let outputs: Vec<_> = result.released.iter().map(|p| format!("pwm{p}")).collect();
-        println!(
-            "Reset done; returned to firmware control: {}",
-            outputs.join(", ")
-        );
+    if result.executed && !result.release_errors.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "Saved settings reset, but firmware handoff failed for {}",
+            result.release_errors.join(", ")
+        ))
+        .into());
     }
     Ok(())
 }
@@ -345,6 +384,52 @@ pub fn reset(socket: &Path, execute: bool, everything: bool) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_reports_system_curves_and_firmware_handoff_failures() {
+        let mut result: FanResetResult = serde_json::from_value(serde_json::json!({
+            "executed": false, "removed_presets": ["silent"], "cleared_knowledge": true,
+            "released": [], "fan": { "firmware": false }, "curve_channels": [1]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        render_reset(&mut out, &result, false).unwrap();
+        let preview = String::from_utf8(out).unwrap();
+        assert!(preview.contains("Would delete") && preview.contains("Would clear"));
+        assert!(preview.contains("default curves") && preview.contains("pwm1"));
+        assert!(!preview.contains("firmware control"));
+
+        result.executed = true;
+        result.released.push(2);
+        result.release_errors.push("pwm3: cannot write".into());
+        for json in [false, true] {
+            let mut out = Vec::new();
+            let error = render_reset(&mut out, &result, json).unwrap_err();
+            assert!(error.to_string().contains("pwm3: cannot write"));
+            if json {
+                let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(parsed["fan"]["firmware"], false);
+                assert_eq!(parsed["released"][0], 2);
+            } else {
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains("default curves"));
+                assert!(text.contains("Returned to firmware control: pwm2"));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_reset_does_not_assume_firmware_control() {
+        let result: FanResetResult = serde_json::from_value(serde_json::json!({
+            "executed": true, "removed_presets": [], "cleared_knowledge": false, "released": []
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        render_reset(&mut out, &result, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("did not report"));
+        assert!(!text.contains("firmware control"));
+    }
 
     #[test]
     fn fan_preset_persist_error_fails_without_false_success() {

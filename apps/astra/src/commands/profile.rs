@@ -19,7 +19,7 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
-fn describe_fan(plan: &FanPlan) -> String {
+pub(super) fn describe_fan(plan: &FanPlan) -> String {
     let base = match (&plan.preset, plan.firmware) {
         (Some(name), _) => format!("preset {name}"),
         (None, true) => "firmware control".to_owned(),
@@ -116,7 +116,7 @@ fn list(socket: &Path, json: bool) -> CliResult {
     }
     println!("CPU: {}", describe_cpu(&report.cpu));
     if report.fan_presets.is_empty() {
-        println!("Fan presets: none defined; fans stay under firmware control");
+        println!("No named fan presets");
     } else {
         println!("Fan presets: {}", report.fan_presets.join(", "));
     }

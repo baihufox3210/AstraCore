@@ -99,6 +99,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -117,6 +118,9 @@ version = "0.1.0"
 [[package]]
 name = "astracore-policy"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "astracore-types"
@@ -137,6 +141,7 @@ dependencies = [
  "clap",
  "libc",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

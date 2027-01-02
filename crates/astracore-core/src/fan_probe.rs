@@ -56,6 +56,16 @@ pub enum Stop {
     RestoreFailed,
 }
 
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Hot => "the CPU is too hot or its temperature is unavailable",
+            Self::Cancelled => "the service is shutting down",
+            Self::RestoreFailed => "an output could not be returned to firmware control",
+        })
+    }
+}
+
 fn note(result: &mut ProbedChannel, text: impl Into<String>) {
     result.note = Some(text.into());
 }
@@ -206,17 +216,18 @@ pub fn probe_channel(
 }
 
 /// Test every output in turn, reporting progress as `(finished, total, current output)`.
-/// After a stop, the outputs not yet tested are listed as untested.
+/// After a stop, the outputs not yet tested are listed as untested, and the reason for it is
+/// returned as well.
 pub fn probe_all(
     io: &mut dyn ProbeIo,
     cfg: &ProbeConfig,
     pwms: &[u8],
     progress: &mut dyn FnMut(usize, usize, u8),
-) -> Vec<ProbedChannel> {
+) -> (Vec<ProbedChannel>, Option<Stop>) {
     let mut results = Vec::new();
-    let mut stopped = false;
+    let mut stopped = None;
     for (index, &pwm) in pwms.iter().enumerate() {
-        if stopped {
+        if stopped.is_some() {
             results.push(ProbedChannel {
                 pwm,
                 baseline_percent: io.duty_percent(pwm).unwrap_or(0),
@@ -228,10 +239,10 @@ pub fn probe_all(
         }
         progress(index, pwms.len(), pwm);
         let (result, stop) = probe_channel(io, cfg, pwm);
-        stopped = stop.is_some();
+        stopped = stop;
         results.push(result);
     }
-    results
+    (results, stopped)
 }
 
 #[cfg(test)]
@@ -325,7 +336,7 @@ mod tests {
     fn finds_the_shared_output_and_never_lowers_a_duty() {
         let mut chip = Chip::new();
         let mut steps = Vec::new();
-        let results = probe_all(
+        let (results, _) = probe_all(
             &mut chip,
             &config(),
             &[2, 3, 4, 7],
@@ -390,7 +401,7 @@ mod tests {
     fn a_hot_cpu_stops_the_run_before_touching_any_output() {
         let mut chip = Chip::new();
         chip.celsius = 86.0;
-        let results = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
+        let (results, _) = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
         assert!(!results[0].tested && !results[1].tested);
         assert!(results[0].note.as_ref().unwrap().contains("too hot"));
         assert!(results[1].note.as_ref().unwrap().contains("not tested"));
@@ -402,7 +413,7 @@ mod tests {
     fn failed_restore_stops_the_remaining_probes() {
         let mut chip = Chip::new();
         chip.fail_restore = true;
-        let results = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
+        let (results, _) = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
         assert!(
             results[0]
                 .note
@@ -418,7 +429,7 @@ mod tests {
     fn cancelling_restores_and_stops() {
         let mut chip = Chip::new();
         chip.cancel_after = Some(1);
-        let results = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
+        let (results, _) = probe_all(&mut chip, &config(), &[2, 4], &mut |_, _, _| {});
         assert!(!results[0].tested);
         assert!(results[0].note.as_ref().unwrap().contains("shutting down"));
         assert!(chip.log.contains(&"restore 2".to_owned()));

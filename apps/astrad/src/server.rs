@@ -168,23 +168,46 @@ fn peer(stream: &UnixStream) -> io::Result<Caller> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Supplementary groups of the connecting process.
-    let mut groups = vec![credentials.gid];
-    if let Ok(status) = fs::read_to_string(format!("/proc/{}/status", credentials.pid)) {
-        groups.extend(
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Groups:"))
-                .into_iter()
-                .flat_map(str::split_whitespace)
-                .filter_map(|gid| gid.parse::<u32>().ok()),
-        );
-    }
+    // Query the credentials captured at connect time, independent of PID lifetime.
+    // Older kernels can still authorize by primary group, uid or active session.
+    let mut groups = peer_groups(stream).unwrap_or_default();
+    groups.push(credentials.gid);
     Ok(Caller {
         uid: credentials.uid,
         groups,
         active_session: has_active_session(credentials.uid),
     })
+}
+
+#[allow(unsafe_code)]
+fn peer_groups(stream: &UnixStream) -> io::Result<Vec<u32>> {
+    // Linux reports the required buffer length in bytes on ERANGE.
+    let mut groups = vec![0u32; 16];
+    loop {
+        let capacity = std::mem::size_of_val(groups.as_slice());
+        let mut length = capacity as libc::socklen_t;
+        // SAFETY: the kernel receives a writable buffer of exactly length bytes
+        // and an in/out socklen_t. Only initialized u32 entries are returned.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                groups.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        let count = length as usize / std::mem::size_of::<u32>();
+        if result == 0 {
+            groups.truncate(count);
+            return Ok(groups);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) || count <= groups.len() || count > 65536 {
+            return Err(error);
+        }
+        groups.resize(count, 0);
+    }
 }
 
 /// systemd-logind records `STATE=active` for users with a session in the foreground.
@@ -296,14 +319,44 @@ fn handle(daemon: &Arc<Daemon>, stream: &UnixStream, caller: &Caller) -> io::Res
                 }
             }
             Ok(()) => {
-                if request.operation().writes_hardware() {
-                    eprintln!("uid {}: {request:?}", caller.uid);
+                let operation = request.operation();
+                let response = dispatch(daemon, caller, request);
+                if operation.writes_hardware() {
+                    // Do not log raw user-supplied paths, target names or payloads.
+                    let result = audit_outcome(&response);
+                    eprintln!("uid={} operation={operation:?} result={result}", caller.uid);
                 }
-                dispatch(daemon, caller, request)
+                response
             }
         },
     };
     ipc::write_response(Deadline::new(stream, TRANSFER_TIME), &response)
+}
+
+fn audit_outcome(response: &Response) -> &'static str {
+    let Response::Ok { data } = response else {
+        return "error";
+    };
+    // Lighting returns per-target errors in an otherwise successful response.
+    // Restore returns the same target array as the entire payload.
+    let targets = data.get("targets").unwrap_or(data);
+    let target_error = targets.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.get("error").is_some_and(|error| !error.is_null()))
+    });
+    if target_error
+        || data
+            .get("persist_error")
+            .is_some_and(|error| !error.is_null())
+        || data
+            .get("release_errors")
+            .and_then(|errors| errors.as_array())
+            .is_some_and(|errors| !errors.is_empty())
+    {
+        return "partial";
+    }
+    "accepted"
 }
 
 /// Count the connection against its user, then serve it in its own thread. The user is
@@ -417,5 +470,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         drop(server);
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn socket_identity_includes_supplementary_groups() {
+        let (stream, _other) = UnixStream::pair().unwrap();
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let expected: Vec<u32> = status
+            .lines()
+            .find_map(|s| s.strip_prefix("Groups:"))
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(peer_groups(&stream).unwrap(), expected);
+        assert_eq!(
+            peer(&stream).unwrap().uid,
+            fs::metadata("/proc/self")
+                .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                .unwrap()
+        );
     }
 }

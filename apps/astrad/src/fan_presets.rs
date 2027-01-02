@@ -32,32 +32,26 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// The machine's fan chip as the kernel exposes it.
-#[derive(Debug, Clone)]
-pub(crate) struct FanHardware {
-    pub controller: String,
-    pub pwms: Vec<u8>,
-    pub tachs: Vec<u8>,
-}
-
-/// Read the single supported fan chip (Nuvoton `nct6*` or ITE `it8*`) from hwmon.
-pub(crate) fn fan_hardware() -> io::Result<FanHardware> {
-    let report = fan_hwmon::discover_fan_controllers(Path::new(sysfs::HWMON))?;
-    match report.devices.as_slice() {
-        [controller] => Ok(FanHardware {
-            controller: controller.name.clone(),
-            pwms: controller.pwm_channels.iter().map(|c| c.channel).collect(),
-            tachs: controller.fan_speeds.iter().map(|f| f.channel).collect(),
-        }),
-        [] => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no supported fan controller (Nuvoton nct6* or ITE it8*) is exposed by the kernel",
-        )),
-        _ => Err(io::Error::new(
+/// Read one supported fan chip and keep the observations for the whole request.
+pub(crate) fn fan_hardware() -> io::Result<fan_hwmon::FanController> {
+    let mut devices = fan_hwmon::discover_fan_controllers(Path::new(sysfs::HWMON))?.devices;
+    if devices.len() > 1 {
+        return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "more than one fan controller was found; this is not supported",
-        )),
+        ));
     }
+    devices.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no supported fan controller (Nuvoton nct6* or ITE it8*) is exposed by the kernel",
+        )
+    })
+}
+
+pub(crate) fn fingerprint(hardware: &fan_hwmon::FanController) -> String {
+    let board = astracore_discovery::discover_board().ok();
+    fan_map::fingerprint(board.as_ref(), &hardware.name)
 }
 
 /// Profiles that select preset `name`: built-in modes name theirs, custom uses its own.
@@ -71,23 +65,12 @@ fn used_by(name: &str, custom: Option<&str>) -> Vec<Mode> {
         .collect()
 }
 
-/// Take the curves on `pumps` out of a plan.
-pub(crate) fn exclude_pumps(pumps: &[u8], plan: &mut FanPlan) {
-    let count = plan.curves.len();
-    plan.curves.retain(|curve| !pumps.contains(&curve.channel));
-    if plan.curves.len() != count {
-        plan.firmware = plan.curves.is_empty();
-        plan.note = Some("PWM outputs assigned to pumps stay under firmware control".to_owned());
-    }
-}
-
 impl Daemon {
     /// Roles of the outputs that have one: the board profile first, then what the user
     /// confirmed.
     pub(crate) fn roles(&self) -> BTreeMap<u8, (FanRole, RoleSource)> {
-        let profile = lock(&self.sampler).profile().cloned();
         let confirmed = lock(&self.state).fan_roles.clone();
-        fan_map::effective_roles(profile.as_ref(), &confirmed)
+        fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed)
     }
 
     /// PWM outputs that are pumps; curves must never use them.
@@ -105,8 +88,9 @@ impl Daemon {
         let hardware = fan_hardware()?;
         let roles = self.roles();
         Ok(hardware
-            .pwms
+            .pwm_channels
             .into_iter()
+            .map(|channel| channel.channel)
             .filter(|pwm| {
                 roles
                     .get(pwm)
@@ -134,9 +118,12 @@ impl Daemon {
     /// word) and the saved ones that are valid on this machine. A preset saved on other
     /// hardware stays saved, and simply does not run until its outputs are confirmed here.
     pub(crate) fn presets(&self) -> FanPresets {
-        let assignable = self.assignable_pwms();
         let mut presets = self.config.fan_presets.clone();
         let user = lock(&self.state).user_fan_presets.clone();
+        if user.is_empty() {
+            return presets;
+        }
+        let assignable = self.assignable_pwms();
         for (name, curves) in user {
             if self.preset_problem(&name, &curves, &assignable).is_none() {
                 presets.insert(name, curves);
@@ -151,10 +138,9 @@ impl Daemon {
             .and_then(|custom| custom.fan_preset)
     }
 
-    fn preset_infos(&self) -> Vec<FanPresetInfo> {
+    fn preset_infos(&self, assignable: io::Result<Vec<u8>>) -> Vec<FanPresetInfo> {
         let user = lock(&self.state).user_fan_presets.clone();
         let custom = self.custom_preset();
-        let assignable = self.assignable_pwms();
         let mut names: Vec<_> = self
             .config
             .fan_presets
@@ -191,10 +177,24 @@ impl Daemon {
             .collect()
     }
 
+    pub(crate) fn exclude_pumps(&self, plan: &mut FanPlan) {
+        Self::exclude_pump_channels(plan, &self.pump_pwms());
+    }
+
+    pub(crate) fn exclude_pump_channels(plan: &mut FanPlan, pumps: &[u8]) {
+        let count = plan.curves.len();
+        plan.curves.retain(|curve| !pumps.contains(&curve.channel));
+        if plan.curves.len() != count {
+            plan.firmware = plan.curves.is_empty();
+            plan.note =
+                Some("PWM outputs assigned to pumps stay under firmware control".to_owned());
+        }
+    }
+
     /// Recompute the fan plan of the recorded profile; true when the running curves change.
     /// The fan loop notices the new generation within one interval and restarts.
     pub(crate) fn refresh_fan_plan(&self) -> bool {
-        let mut plan = match self.recorded_profile() {
+        let plan = match self.recorded_profile() {
             Some(recorded) => match self.resolve(recorded.mode, recorded.custom.as_ref()) {
                 Ok(profile) => profile.fan,
                 Err(error) => {
@@ -204,41 +204,45 @@ impl Daemon {
                     fallback
                 }
             },
-            None => FanPlan::resolve(None, &self.presets(), &self.config.fan_curves),
+            None => {
+                let mut plan =
+                    FanPlan::resolve(None, &self.config.fan_presets, &self.config.fan_curves);
+                self.exclude_pumps(&mut plan);
+                plan
+            }
         };
-        exclude_pumps(&self.pump_pwms(), &mut plan);
-        let mut current = lock(&self.fan_plan);
-        if current.1 == plan {
-            return false;
-        }
-        *current = (current.0 + 1, plan);
-        true
+        self.select_fan_plan(plan)
     }
 
     pub fn fan_setup(&self) -> FanSetup {
-        self.sync_fan_hardware();
-        let (profile, connected) = {
+        let hardware = fan_hardware();
+        let identity = hardware.as_ref().ok().map(fingerprint);
+        let (map, confirmed) = {
+            let state = lock(&self.state);
+            if identity.is_some() && identity != state.fan_fingerprint {
+                // Inspecting a different machine must not change the saved state.
+                (None, BTreeMap::new())
+            } else {
+                (state.fan_map.clone(), state.fan_roles.clone())
+            }
+        };
+        let detected_at = map.as_ref().map(|m| m.taken_unix);
+        let (profile, connected_tachs) = {
             let mut sampler = lock(&self.sampler);
-            let (connected, _) = sampler.headers();
+            let connected = hardware
+                .as_ref()
+                .map(|h| sampler.connected_tachs(h))
+                .unwrap_or_default();
             (sampler.profile().cloned(), connected)
         };
-        let connected_tachs: Vec<u8> = connected.iter().map(|header| header.channel).collect();
-        let hardware = fan_hardware();
-        let (map, detected_at) = {
-            let state = lock(&self.state);
-            (
-                state.fan_map.clone(),
-                state.fan_map.as_ref().map(|m| m.taken_unix),
-            )
-        };
-        let roles = self.roles();
-
+        let roles = fan_map::effective_roles(profile.as_ref(), &confirmed);
         let channels: Vec<FanChannelInfo> = match &hardware {
             Err(_) => Vec::new(),
             Ok(hardware) => hardware
-                .pwms
+                .pwm_channels
                 .iter()
-                .map(|&pwm| {
+                .map(|channel| {
+                    let pwm = channel.channel;
                     let board_headers: Vec<_> = profile
                         .iter()
                         .flat_map(|p| &p.fan_headers)
@@ -249,7 +253,7 @@ impl Daemon {
                         board_headers.iter().map(|header| header.tach).collect()
                     } else if let Some(probe) = &probe {
                         probe.tachs.iter().map(|t| t.tach).collect()
-                    } else if hardware.tachs.contains(&pwm) {
+                    } else if hardware.fan_speeds.iter().any(|fan| fan.channel == pwm) {
                         vec![pwm]
                     } else {
                         Vec::new()
@@ -297,7 +301,17 @@ impl Daemon {
                 .ok(),
             })
             .collect();
-        let controller = hardware.as_ref().ok().map(|h| h.controller.clone());
+        let assignable = hardware
+            .as_ref()
+            .map(|_| {
+                channels
+                    .iter()
+                    .filter(|c| c.assignable)
+                    .map(|c| c.pwm)
+                    .collect()
+            })
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()));
+        let controller = hardware.as_ref().ok().map(|h| h.name.clone());
         FanSetup {
             board: profile.as_ref().and_then(|p| p.boards.first().cloned()),
             controller_verified: controller
@@ -310,8 +324,8 @@ impl Daemon {
             editable: reason.is_none(),
             reason,
             channels,
-            presets: self.preset_infos(),
-            active_preset: self.fan_plan().1.preset,
+            presets: self.preset_infos(assignable),
+            active_preset: lock(&self.fan_plan).1.preset.clone(),
             thermal_hold: self.thermal_hold.load(Ordering::Relaxed),
             limits: FanLimits {
                 min_percent: MIN_PERCENT,
@@ -344,11 +358,10 @@ impl Daemon {
             ));
         }
         cpu_profile::validate_user_preset(&name, &curves, &assignable)?;
-        let preview = fan_preset_info(self, &name, &curves);
         if !execute {
             return Ok(FanPresetResult {
                 executed: false,
-                preset: Some(preview),
+                preset: Some(fan_preset_info(self, &name, &curves)),
                 applied: false,
                 persist_error: None,
             });
@@ -369,7 +382,7 @@ impl Daemon {
         };
         let applied = self.refresh_fan_plan();
         let preset = self
-            .preset_infos()
+            .preset_infos(Ok(assignable))
             .into_iter()
             .find(|info| info.name == name);
         Ok(FanPresetResult {
@@ -415,7 +428,7 @@ impl Daemon {
         Ok(FanPresetResult {
             executed: true,
             preset: self
-                .preset_infos()
+                .preset_infos(Ok(Vec::new()))
                 .into_iter()
                 .find(|info| info.name == name),
             applied,

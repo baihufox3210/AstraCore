@@ -87,6 +87,27 @@ impl ProbedChannel {
 }
 
 impl FanMap {
+    /// The result of a run that stopped early: outputs it did not get to keep what
+    /// `previous` knew about them. `None` when nothing was tested, so nothing was learned.
+    pub fn from_stopped(
+        previous: Option<&Self>,
+        mut channels: Vec<ProbedChannel>,
+        taken_unix: u64,
+    ) -> Option<Self> {
+        if !channels.iter().any(|channel| channel.tested) {
+            return None;
+        }
+        for channel in channels.iter_mut().filter(|channel| !channel.tested) {
+            if let Some(known) = previous.and_then(|map| map.channel(channel.pwm)) {
+                channel.clone_from(known);
+            }
+        }
+        Some(Self {
+            taken_unix,
+            channels,
+        })
+    }
+
     pub fn channel(&self, pwm: u8) -> Option<&ProbedChannel> {
         self.channels.iter().find(|channel| channel.pwm == pwm)
     }
@@ -266,5 +287,40 @@ mod tests {
         assert_ne!(a, fingerprint(Some(&board("B650-E")), "nct6799"));
         assert_ne!(a, fingerprint(Some(&board("B850-A")), "it8688"));
         assert_ne!(a, fingerprint(None, "nct6799"));
+    }
+
+    #[test]
+    fn a_stopped_run_keeps_what_was_known_about_the_rest() {
+        let probed = |pwm, tested, tach: Option<u8>| ProbedChannel {
+            pwm,
+            baseline_percent: 35,
+            tested,
+            note: None,
+            tachs: tach
+                .map(|tach| TachResponse {
+                    tach,
+                    before_rpm: 800,
+                    after_rpm: 1800,
+                })
+                .into_iter()
+                .collect(),
+        };
+        let previous = FanMap {
+            taken_unix: 1,
+            channels: vec![probed(2, true, Some(2)), probed(4, true, Some(4))],
+        };
+        let stopped = vec![
+            probed(2, true, Some(5)),
+            probed(4, false, None),
+            probed(6, false, None),
+        ];
+        let map = FanMap::from_stopped(Some(&previous), stopped, 2).unwrap();
+        assert_eq!(map.taken_unix, 2);
+        assert_eq!(map.drivers_of(5), [2], "the new result counts");
+        assert_eq!(map.channel(4), previous.channel(4));
+        assert!(!map.channel(6).unwrap().tested);
+
+        let nothing = vec![probed(2, false, None), probed(4, false, None)];
+        assert_eq!(FanMap::from_stopped(Some(&previous), nothing, 3), None);
     }
 }

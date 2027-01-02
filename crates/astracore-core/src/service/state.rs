@@ -11,7 +11,7 @@ use astracore_types::Rgb;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -286,7 +286,7 @@ impl State {
 
     /// A missing file is an empty state.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(path) {
+        let bytes = match super::read_service_file(path, persist::STATE_LIMIT) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
@@ -300,11 +300,14 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.schema_version == 1 {
+            return persist::write_json(path, self, true, persist::STATE_LIMIT);
+        }
         let state = Self {
             schema_version: 1,
             ..self.clone()
         };
-        persist::write_json(path, &state, true)
+        persist::write_json(path, &state, true, persist::STATE_LIMIT)
     }
 }
 #[cfg(test)]
@@ -516,8 +519,11 @@ mod tests {
                 effect: Effect::Static,
             },
         );
+        use std::os::unix::fs::MetadataExt;
         state.save(&path).unwrap();
+        let first = std::fs::metadata(&path).unwrap();
         state.save(&path).unwrap();
+        assert_eq!(first.ino(), std::fs::metadata(&path).unwrap().ino());
         let loaded = State::load(&path).unwrap();
         assert_eq!(loaded.lighting, state.lighting);
         assert_eq!(loaded.schema_version, 1);
@@ -542,6 +548,6 @@ mod tests {
             (loaded.lighting_mode, loaded.sync),
             (LightingMode::Sync, state.sync)
         );
-        fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

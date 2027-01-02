@@ -3,7 +3,7 @@ use astracore_core::{
     cpu_profile::FanPlan,
     lighting::{Availability, Config},
     service::{
-        ServiceConfig, State,
+        ServiceConfig, State, effective_uid,
         ipc::{FanDetection, FanStatus, RestoreEntry, Status},
     },
     telemetry::Sampler,
@@ -12,7 +12,6 @@ use astracore_policy::Policy;
 use std::{
     collections::BTreeMap,
     fs, io,
-    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{Mutex, MutexGuard, atomic::AtomicBool},
@@ -72,12 +71,6 @@ fn group_id(name: &str) -> Option<u32> {
         })
 }
 
-#[allow(unsafe_code)]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
 /// Read a lighting configuration on behalf of `owner` (`None` = root, any owner).
 /// The file must be a regular, non-symlink file owned by that user, so a client
 /// cannot make the root daemon read files it does not own.
@@ -101,9 +94,7 @@ pub(crate) fn read_config(path: &Path, owner: Option<u32>) -> io::Result<Config>
             "lighting configuration must be a regular file owned by the requesting user",
         ));
     }
-    let mut bytes = Vec::new();
-    file.take(1024 * 1024).read_to_end(&mut bytes)?;
-    Config::from_json(&bytes)
+    Config::from_file(&file)
 }
 
 impl Daemon {
@@ -126,7 +117,8 @@ impl Daemon {
             loop_paused: AtomicBool::new(false),
             detect: Mutex::new(FanDetection::idle()),
             sampler: Mutex::new(sampler),
-            policy: Policy::new(effective_uid(), client_gid, config.allow_active_sessions),
+            policy: Policy::new(effective_uid(), client_gid, config.allow_active_sessions)
+                .with_writes(config.group_writes.clone(), config.session_writes.clone()),
             client_gid,
             hardware: Mutex::new(()),
             state: Mutex::new(state),
@@ -174,16 +166,38 @@ impl Daemon {
         Ok(())
     }
 
-    /// The fan loop polls this; a new generation means the selection changed.
+    /// Return the current selection for a status response or when starting the fan loop.
     pub fn fan_plan(&self) -> (u64, FanPlan) {
         lock(&self.fan_plan).clone()
+    }
+
+    /// The steady-state fan loop only needs a generation check. Copy the curves on change.
+    pub(crate) fn changed_fan_plan(&self, generation: u64) -> Option<(u64, FanPlan)> {
+        let current = lock(&self.fan_plan);
+        (current.0 != generation).then(|| current.clone())
+    }
+
+    /// Called under the CPU/fan operation lock, or before starting the fan loop.
+    pub(crate) fn select_fan_plan(&self, plan: FanPlan) -> bool {
+        let mut current = lock(&self.fan_plan);
+        if plan.curves.is_empty() {
+            self.thermal_hold
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if current.1 == plan {
+            return false;
+        }
+        *current = (current.0 + 1, plan);
+        true
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::{
+        ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf, sync::mpsc, thread, time::Duration,
+    };
 
     /// Removed with everything in it at the end of a test.
     pub(crate) struct Directory(pub PathBuf);
@@ -247,7 +261,6 @@ pub(crate) mod tests {
         assert_eq!(daemon.firmware_enable(2), Some(5));
         assert!(same(file));
     }
-    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
 
     #[test]
     #[allow(unsafe_code)]

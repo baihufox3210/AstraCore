@@ -41,6 +41,14 @@ progress, and `astra daemon restore` reapplies the recorded lighting now.
 {"allow_active_sessions": true, "client_group": "astracore", "restore_lighting": true, "fan_curves": [], "fan_presets": {}}
 ```
 
+When running as root, astrad requires the service configuration and state file to
+be regular files owned by root without group or other write permission. Check
+these permissions before upgrading, including on the legacy state file if migrating.
+Use mode `0644` or `0600` for the service configuration and `0600` for state.
+The configuration and lighting manifest are each limited to 1 MiB, and state to
+16 MiB. Changed state is written atomically and synced. An identical private file
+with the expected owner and a single link is left untouched.
+
 **Fan curves** in the root-owned `/etc/astracore/astrad.json` are the administrator's
 defaults and are not restricted beyond the validation below. The list is empty by
 default. Example:
@@ -62,7 +70,8 @@ A missing, ambiguous or implausible sensor reading, a failed PWM write, or
 daemon shutdown triggers a return to firmware control. If the handoff fails,
 astrad reports `release_pending`, holds the output at 100% if possible, and retries every
 interval while running. Fan detection and new curve takeovers wait for the pending
-handoffs. After a crash, systemd runs `astrad --release-fans`. A broken `astrad.json` stops
+handoffs. If another program, or the firmware after a suspend, changes an output that a
+curve drives, the curve sets it again at the next interval. After a crash, systemd runs `astrad --release-fans`. A broken `astrad.json` stops
 the service from starting, but not `--release-fans`: it uses the state file named there if
 that can still be read, or else the default one. A curve released after a write error stays off until the
 plan changes or the daemon restarts. Restart the service after editing the file.
@@ -76,28 +85,62 @@ service restarts.
 opens hidraw, i2c and USB device nodes. The unit still makes the file system read-only
 outside `/sys`, `/dev`, `/run/astracore` and `/var/lib/astracore`, and restricts kernel
 tunables it does not need, namespaces, address families (Unix and netlink only), system
-calls and capabilities (`systemd-analyze security astrad` rates it about 4.0). The unit
-file lists the options left out because they would block hardware access.
+calls and capabilities. The unit lists its capability allowlist. Hardware drivers
+may still require `CAP_SYS_ADMIN` and `CAP_SYS_RAWIO`.
 
-**Access control.** Each request is checked by `astracore-policy` against
-`SO_PEERCRED` credentials. Root, the daemon's user, members of `client_group`, and
-users with an active local logind session (like udev `uaccess`) are allowed. On
-a shared machine, set `"allow_active_sessions": false`; the socket then becomes
-`0660 root:astracore`, and only group members are allowed. Previews and status do
-not write hardware. The IPC protocol (`astracore_core::service::ipc`) is
-newline-delimited JSON with one request per connection. Methods: `status`,
-`set_lighting`, `set_sync`, `set_lighting_mode`, `get_lighting`, `restore_lighting`,
-`get_profiles`, `set_profile`, `telemetry`, `get_fans`, `set_fan_preset`, `delete_fan_preset`,
-`detect_fans`, `set_fan_role` and `reset_fans`.
-Setting a profile (`set_profile` with `execute`) is a hardware write and is
-authorized like lighting writes. At most 64 connections are served at once, 16 per user
-(2 for users who are not allowed); a request must arrive, and its response be read, within
-5 seconds each.
+**Access control.** Each request is checked by `astracore-policy`. The kernel
+supplies the peer identity and groups at connection time through `SO_PEERCRED`
+and `SO_PEERGROUPS`. If supplementary groups are unavailable, only the primary
+group is considered for group access. Root and the daemon owner have full access.
+Members of `client_group` and users with an active local logind session can read
+status and preview changes. By default both classes also have all write permissions.
+Set `"allow_active_sessions": false` to disable session access. The socket then
+uses mode `0660` with a resolved client group or `0600` without one.
 
-## Saving fan curves without authentication
+Use `group_writes` and `session_writes` to restrict writes. An omitted list grants
+all four permissions, an empty list grants none, and users qualifying through both
+classes get the union. For example, this allows local users to monitor hardware and
+preview changes while only the client group can apply lighting and CPU profiles.
 
-Any user the policy allows (root, the daemon's user, the client group, or an active local
-session, like lighting and CPU profiles) can save fan presets through astrad. There is
+```json
+{
+  "allow_active_sessions": true,
+  "client_group": "astracore",
+  "session_writes": [],
+  "group_writes": ["lighting", "profiles"]
+}
+```
+
+| Permission | Operations |
+| --- | --- |
+| `lighting` | Apply lighting, sync, source and mode changes or reapply recorded lighting |
+| `profiles` | Apply CPU settings and activate the profile's existing fan curves |
+| `fan_presets` | Save or delete fan presets, including a currently selected preset |
+| `fan_setup` | Detect fans, confirm roles, reset fan settings and delete saved presets during reset |
+
+**IPC.** The protocol (`astracore_core::service::ipc`) uses newline-delimited JSON
+with one request per connection. The request limit is 64 KiB and the response
+limit is 1 MiB including the newline. Up to 64 clients are served
+at once, 16 per user (2 for users who are not allowed); others are told to try again.
+Reading and writing each have a five-second deadline separate from hardware work.
+The journal records caller UID, operation and request outcome for writes. A request
+accepted for background processing can still fail. Inspect the detection or restore
+report for the final hardware result.
+
+Methods include `status`, `set_lighting`, `set_sync`, `set_lighting_mode`,
+`get_lighting`, `restore_lighting`, `get_profiles`, `set_profile`, `telemetry`,
+`get_fans`, `set_fan_preset`, `delete_fan_preset`, `detect_fans`, `set_fan_role`
+and `reset_fans`.
+
+**Sampling.** The thermal guard and curves share a fresh hwmon snapshot each
+control interval. Display clients share a separate on-demand telemetry sample for
+up to 500 ms. Run `cargo bench --locked -p astracore-core --bench hwmon_snapshot`
+to compare repeated scans against a shared snapshot using temporary files. CI
+records these timings without imposing a machine-specific threshold.
+
+## Saving fan curves
+
+Users with the `fan_presets` permission can save fan presets through astrad. There is
 no password step: saving a preset that the active profile uses changes the running
 curves within one fan interval (2 seconds by default), and the preset is stored in the
 daemon's state file for the next boot.
@@ -151,7 +194,7 @@ two headers) without a profile. `astra fans detect` previews it; `--execute` sta
 astrad. Every output that is not a pump is raised in turn (never lowered), watched for
 12 seconds and restored, about 25 seconds per output. It skips outputs the firmware already
 runs near full speed (a pump is often run that way) and outputs another program controls,
-stops and restores at 85 °C or when the temperature cannot be read, and the fan loop hands
+stops (keeping earlier results) and restores at 85 °C or when the temperature cannot be read, and the fan loop hands
 its curves back while it runs. The result is saved and shown in `fans presets` and the
 telemetry (`shares_pwm_with`, the `pwm` of each header).
 

@@ -113,6 +113,20 @@ fn carried_over(path: PathBuf, legacy: PathBuf) -> io::Result<PathBuf> {
 }
 
 impl Config {
+    /// Load an unbound setup manifest. Store::install checks it against this host.
+    pub fn read_manifest(path: &Path) -> io::Result<Self> {
+        let bytes = crate::persist::read_path(path, crate::persist::CONFIG_LIMIT)?;
+        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))
+    }
+
+    /// Parse an installed configuration from a freshly opened, owner-checked file.
+    pub fn from_file(file: &fs::File) -> io::Result<Self> {
+        Self::from_json(&crate::persist::read_file(
+            file,
+            crate::persist::CONFIG_LIMIT,
+        )?)
+    }
+
     /// Parse an installed configuration and validate it against this host.
     pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
         let config: Self =
@@ -178,11 +192,14 @@ impl Config {
     }
 }
 pub(crate) fn load(path: &Path) -> io::Result<Config> {
-    Config::from_json(&fs::read(path)?)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    Config::from_json(&crate::persist::read_path(
+        path,
+        crate::persist::CONFIG_LIMIT,
+    )?)
+    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 pub(crate) fn save(path: &Path, config: &Config, replace: bool) -> io::Result<()> {
-    crate::persist::write_json(path, config, replace)
+    crate::persist::write_json(path, config, replace, crate::persist::CONFIG_LIMIT)
 }
 
 /// Host-local configuration transactions shared by CLI and library clients.

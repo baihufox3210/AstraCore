@@ -137,19 +137,10 @@ pub fn run(action: ManagedAction, config: Option<PathBuf>, socket: Option<PathBu
     match action {
         ManagedAction::Setup { from } => {
             reject_socket(&socket)?;
-            let bytes = fs::read(&from).map_err(|error| {
+            let config = Config::read_manifest(&from).map_err(|error| {
                 io::Error::new(
                     error.kind(),
-                    format!(
-                        "failed to read lighting manifest {}: {error}",
-                        from.display()
-                    ),
-                )
-            })?;
-            let config: Config = serde_json::from_slice(&bytes).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid lighting manifest {}: {error}", from.display()),
+                    format!("lighting manifest {}: {error}", from.display()),
                 )
             })?;
             store.install(config)?;
