@@ -293,7 +293,7 @@ impl Daemon {
                 BTreeMap::new()
             }
         };
-        let roles = fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed);
+        let roles = fan_map::effective_roles(self.board.as_ref(), &confirmed);
         let driven = self.driven_pwms();
         let cfg = ProbeConfig::default();
         let (mut plan, mut run) = (Vec::new(), Vec::new());
@@ -405,7 +405,7 @@ impl Daemon {
             }
             None => FanPlan::resolve(None, &self.config.fan_presets, &self.config.fan_curves),
         };
-        let roles = fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed);
+        let roles = fan_map::effective_roles(self.board.as_ref(), &confirmed);
         let pumps: Vec<_> = roles
             .into_iter()
             .filter_map(|(channel, (role, _))| (role == FanRole::Pump).then_some(channel))

@@ -1,12 +1,13 @@
 //! Shared daemon state. Operations live in `lighting` and `profile`.
 use astracore_core::{
+    board::BoardProfile,
     cpu_profile::FanPlan,
     lighting::{Availability, Config},
     service::{
         ServiceConfig, State, effective_uid,
         ipc::{FanDetection, FanStatus, RestoreEntry, Status},
     },
-    telemetry::Sampler,
+    telemetry::{Invalidator, Sampler},
 };
 use astracore_policy::Policy;
 use std::{
@@ -37,7 +38,9 @@ pub struct Daemon {
     pub(crate) availability: Mutex<BTreeMap<String, (Instant, Availability)>>,
     /// Selected fan curves with a generation counter the fan loop watches.
     pub(crate) fan_plan: Mutex<(u64, FanPlan)>,
-    /// Serializes CPU profile writes.
+    /// Serializes CPU profile and fan changes with the fan loop, which takes it every
+    /// interval. Never wait for `sampler` while holding it: a hanging NVIDIA driver would
+    /// stop the loop, and with it the watchdog.
     pub(crate) cpu: Mutex<()>,
     pub(crate) profile_error: Mutex<Option<String>>,
     /// The over-temperature guard has handed the curve channels back to firmware.
@@ -47,8 +50,11 @@ pub struct Daemon {
     /// The fan loop has stopped driving curves because of `probing`.
     pub(crate) loop_paused: AtomicBool,
     pub(crate) detect: Mutex<FanDetection>,
-    /// Telemetry counters, the NVML session and headers seen spinning.
+    /// Telemetry counters, the NVML session and headers seen spinning. Held for a whole
+    /// sample; `board` and `sample` are what other operations need of it.
     pub(crate) sampler: Mutex<Sampler>,
+    pub(crate) board: Option<BoardProfile>,
+    pub(crate) sample: Invalidator,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -116,6 +122,8 @@ impl Daemon {
             probing: AtomicBool::new(false),
             loop_paused: AtomicBool::new(false),
             detect: Mutex::new(FanDetection::idle()),
+            board: sampler.profile().cloned(),
+            sample: sampler.invalidator(),
             sampler: Mutex::new(sampler),
             policy: Policy::new(effective_uid(), client_gid, config.allow_active_sessions)
                 .with_writes(config.group_writes.clone(), config.session_writes.clone()),

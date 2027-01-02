@@ -71,10 +71,15 @@ daemon shutdown triggers a return to firmware control. If the handoff fails,
 astrad reports `release_pending`, holds the output at 100% if possible, and retries every
 interval while running. Fan detection and new curve takeovers wait for the pending
 handoffs. If another program, or the firmware after a suspend, changes an output that a
-curve drives, the curve sets it again at the next interval. After a crash, systemd runs `astrad --release-fans`. A broken `astrad.json` stops
-the service from starting, but not `--release-fans`: it uses the state file named there if
-that can still be read, or else the default one. A curve released after a write error stays off until the
-plan changes or the daemon restarts. Restart the service after editing the file.
+curve drives, the curve sets it again at the next interval. After a crash, systemd runs
+`astrad --release-fans`. A broken `astrad.json` stops the service from starting, but not
+`--release-fans`: it uses the state file named there if that can still be read, or else the
+default one. Restart the service after editing the file.
+
+A curve that failed, or whose fan driver was not loaded yet, is tried again after 10 s, 30 s,
+1, 2, 5 and 10 minutes. After that it stays off until the plan changes or the daemon restarts.
+A curve that then runs for 10 minutes gets all its attempts back. The output is under firmware
+control meanwhile, and `astra daemon status` shows the reason.
 
 **Watchdog.** The unit is `Type=notify` with `WatchdogSec=30`: astrad reports ready once
 its socket listens, and the fan-curve loop pings systemd on every iteration. If the loop

@@ -51,6 +51,8 @@ To release `X.Y.Z`:
   without returning it to firmware in between.
 - `astrad` answers requests at once instead of after up to 100 ms, and reads only the CPU
   temperature where it needs nothing else.
+- A failed fan curve is tried again after 10 s, 30 s, 1, 2, 5 and 10 minutes before it stays
+  off. This also covers a fan driver that loads after `astrad` started.
 - GPU fans and the maximum GPU clock are read at most every 3 s; they took nearly all of the
   CPU time of a telemetry sample.
 
@@ -66,7 +68,6 @@ To release `X.Y.Z`:
 - `astra-helper install` restarts an already running service, and a kernel module that
   cannot be loaded no longer aborts it.
 - Fan reset reports the configured plan when administrator curves still apply.
-  Faulted curves stay off until the plan changes or the daemon restarts.
 - CPU usage stays within range when the kernel's iowait counter goes backwards.
   CPU topology changes reset the sampling baseline.
 - Boot restore reports CPU profile persistence errors.
@@ -77,6 +78,10 @@ To release `X.Y.Z`:
 - The fan detection preview no longer reports outputs run by astrad's own curves as
   controlled by another program, and counts them in the estimated time. They are marked
   `driven_by_astrad` in JSON.
+- An NVIDIA driver that hangs during a telemetry request no longer stops the fan curves when a
+  profile or fan setting is changed meanwhile.
+- A `lianli-daemon` that hangs holds up other lights for 5 s at most. Connecting to it could
+  block forever after about half an hour.
 - After a crash the fans are also released when their driver had loaded after `astrad`
   started: recorded firmware modes are now saved with the hardware fingerprint.
 - `astra-helper install` now creates the `astracore` group through sysusers; without it,

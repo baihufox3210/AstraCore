@@ -109,7 +109,7 @@ impl Daemon {
     ) -> io::Result<ProfileResult> {
         let result = cpu_pstate::apply(Path::new(sysfs::CPU), &profile.cpu);
         // A failed write may also have changed the observed state during rollback.
-        lock(&self.sampler).invalidate();
+        self.sample.invalidate();
         let applied = match result {
             Ok(state) => state,
             Err(error) => {
@@ -215,7 +215,7 @@ impl Daemon {
         let custom = boot.recorded.custom.as_ref();
         if matches!(boot.cpu, CpuRestore::Pending | CpuRestore::Failed(_)) {
             let result = cpu_profile::cpu_settings(mode, custom).and_then(|cpu| apply(&cpu));
-            lock(&self.sampler).invalidate();
+            self.sample.invalidate();
             boot.cpu = match result {
                 Ok(()) => {
                     eprintln!("profile: {mode} CPU settings restored");
@@ -295,11 +295,11 @@ impl Daemon {
             .flat_map(|map| &map.channels)
             .flat_map(|channel| channel.tachs.iter().map(|t| (t.tach, channel.pwm)))
             .collect();
-        let (mut telemetry, roles) = {
+        let roles = astracore_core::fan_map::effective_roles(self.board.as_ref(), &confirmed);
+        let mut telemetry = {
             let mut sampler = lock(&self.sampler);
             sampler.set_wiring(wiring);
-            let roles = astracore_core::fan_map::effective_roles(sampler.profile(), &confirmed);
-            (sampler.read_cached(), roles)
+            sampler.read_cached()
         };
         let names: Vec<(u8, String)> = telemetry
             .fans
@@ -370,7 +370,11 @@ mod tests {
         service::{ServiceConfig, State},
         telemetry::Sampler,
     };
-    use std::fs;
+    use std::{
+        fs,
+        sync::{Arc, mpsc},
+        thread,
+    };
 
     fn curves(channel: u8) -> Vec<FanCurve> {
         serde_json::from_value(serde_json::json!([{
@@ -445,6 +449,39 @@ mod tests {
             custom: None,
         });
         assert!(daemon.restore_step(&mut boot, |_| panic!("superseded")));
+    }
+
+    /// A hanging NVIDIA driver keeps the sampler locked. Everything that holds the lock the
+    /// fan loop needs must still finish, or the watchdog would end the daemon.
+    #[test]
+    fn a_hanging_sample_does_not_hold_up_fan_and_profile_changes() {
+        let (daemon, _directory) = daemon("hanging-sample");
+        let daemon = Arc::new(daemon);
+        let mut boot = boot(&daemon, Mode::Balanced, None);
+        let sample = lock(&daemon.sampler);
+        let (sender, finished) = mpsc::channel();
+        let worker = daemon.clone();
+        // Not a scoped thread: it would never be joined if this failed.
+        thread::spawn(move || {
+            assert!(worker.restore_step(&mut boot, |_| Ok(())));
+            sender.send("restore").unwrap();
+            worker.set_profile(Mode::Silent, None, false).unwrap();
+            sender.send("profile preview").unwrap();
+            worker.reset_fans(false, true).unwrap();
+            sender.send("reset preview").unwrap();
+            // Without a fan chip this ends before the roles are needed.
+            let _ = worker.detect_fans(false);
+            sender.send("detection preview").unwrap();
+            worker.pump_pwms();
+            sender.send("roles").unwrap();
+        });
+        for _ in 0..5 {
+            finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("waits for the sampler");
+        }
+        assert!(daemon.cpu.try_lock().is_ok());
+        drop(sample);
     }
 
     #[test]

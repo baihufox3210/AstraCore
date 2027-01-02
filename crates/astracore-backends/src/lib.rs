@@ -5,6 +5,7 @@
 //! (normally [`astracore_discovery::sysfs::HID`]).
 pub mod aura_hid;
 pub mod cpu_pstate;
+pub mod deadline;
 pub mod ene_smbus;
 pub mod fan_hwmon;
 pub mod lianli_ipc;

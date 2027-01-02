@@ -70,7 +70,7 @@ impl Daemon {
     /// confirmed.
     pub(crate) fn roles(&self) -> BTreeMap<u8, (FanRole, RoleSource)> {
         let confirmed = lock(&self.state).fan_roles.clone();
-        fan_map::effective_roles(lock(&self.sampler).profile(), &confirmed)
+        fan_map::effective_roles(self.board.as_ref(), &confirmed)
     }
 
     /// PWM outputs that are pumps; curves must never use them.
@@ -227,15 +227,12 @@ impl Daemon {
             }
         };
         let detected_at = map.as_ref().map(|m| m.taken_unix);
-        let (profile, connected_tachs) = {
-            let mut sampler = lock(&self.sampler);
-            let connected = hardware
-                .as_ref()
-                .map(|h| sampler.connected_tachs(h))
-                .unwrap_or_default();
-            (sampler.profile().cloned(), connected)
-        };
-        let roles = fan_map::effective_roles(profile.as_ref(), &confirmed);
+        let profile = self.board.as_ref();
+        let connected_tachs = hardware
+            .as_ref()
+            .map(|h| lock(&self.sampler).connected_tachs(h))
+            .unwrap_or_default();
+        let roles = fan_map::effective_roles(profile, &confirmed);
         let channels: Vec<FanChannelInfo> = match &hardware {
             Err(_) => Vec::new(),
             Ok(hardware) => hardware
@@ -313,7 +310,7 @@ impl Daemon {
             .map_err(|error| io::Error::new(error.kind(), error.to_string()));
         let controller = hardware.as_ref().ok().map(|h| h.name.clone());
         FanSetup {
-            board: profile.as_ref().and_then(|p| p.boards.first().cloned()),
+            board: profile.and_then(|p| p.boards.first().cloned()),
             controller_verified: controller
                 .as_deref()
                 .is_some_and(fan_hwmon::is_verified_controller),

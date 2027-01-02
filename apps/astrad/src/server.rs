@@ -4,6 +4,7 @@ use crate::{
     daemon::{Daemon, lock},
     notify, signals,
 };
+use astracore_backends::deadline::Deadline;
 use astracore_core::{
     lighting::Request as LightingRequest,
     service::{
@@ -15,7 +16,6 @@ use astracore_policy::{Caller, Operation};
 use std::{
     collections::BTreeMap,
     fs, io,
-    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -26,7 +26,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Connections served at once, in total and per user. Every one holds a file descriptor,
@@ -75,47 +75,6 @@ impl Drop for Slot {
                 open.remove(&self.uid);
             }
         }
-    }
-}
-
-/// A stream with a deadline for the whole transfer. A plain socket timeout applies to each
-/// read or write, so a client sending single bytes could stay connected indefinitely.
-struct Deadline<'a> {
-    stream: &'a UnixStream,
-    at: Instant,
-}
-
-impl<'a> Deadline<'a> {
-    fn new(stream: &'a UnixStream, time: Duration) -> Self {
-        Self {
-            stream,
-            at: Instant::now() + time,
-        }
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        self.at
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "client is too slow"))
-    }
-}
-
-impl Read for Deadline<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(buffer)
-    }
-}
-
-impl Write for Deadline<'_> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
     }
 }
 
@@ -430,6 +389,7 @@ pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Write, time::Instant};
 
     #[test]
     fn connections_are_limited_per_user_and_in_total() {

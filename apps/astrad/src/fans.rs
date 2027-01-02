@@ -15,13 +15,33 @@ use astracore_core::{
     service::ipc::{FanState, FanStatus},
 };
 use astracore_discovery::sysfs;
-use std::{collections::BTreeMap, io, path::Path, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 type Controller = CurveController<HwmonTemperature, HwmonPwm>;
 
 /// Attempts of `--release-fans`, which has no loop to retry later.
 const RELEASE_ATTEMPTS: u32 = 3;
 const RELEASE_RETRY: Duration = Duration::from_millis(500);
+
+/// Waits before a failed curve is tried again, one after the other. It covers a fan driver
+/// that loads late and a failed write. After the last one the curve stays off until the plan
+/// changes or astrad restarts, so a fan is not switched back and forth forever.
+const CURVE_RETRIES: [Duration; 6] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(10 * 60),
+];
+/// A curve that has run this long gets all its retries back.
+const CURVE_STABLE: Duration = Duration::from_secs(10 * 60);
 
 /// Take over one output: remember the firmware's mode first, and refuse when it could not
 /// be handed back (an unverified chip whose mode was not seen before).
@@ -116,8 +136,16 @@ fn hold_full_speed(channel: u8) -> io::Result<()> {
     Ok(())
 }
 
-/// A failed channel stays off for this plan generation, including across thermal
-/// holds and fan detection. Only a new plan or daemon restart clears the failure.
+/// When a failed curve is tried again.
+#[derive(Clone, Copy)]
+enum Failure {
+    RetryAt(Instant),
+    Final,
+}
+
+/// A failed channel stays under firmware control until its next attempt (see
+/// [`CURVE_RETRIES`]), including across thermal holds and fan detection. A new plan starts
+/// over.
 struct Channel {
     pwm: u8,
     controller: Option<Controller>,
@@ -126,7 +154,11 @@ struct Channel {
     previous: Option<Controller>,
     /// Something else keeps changing the output; logged once.
     contested: bool,
-    failure: Option<String>,
+    failure: Option<Failure>,
+    /// Retries used up since the curve last ran for [`CURVE_STABLE`].
+    retries: usize,
+    /// When the curve last started to work.
+    running_since: Option<Instant>,
 }
 
 impl Channel {
@@ -137,7 +169,30 @@ impl Channel {
             previous,
             contested: false,
             failure: None,
+            retries: 0,
+            running_since: None,
         }
+    }
+
+    /// Schedule the next attempt after a failure at `now`; the reason for the status.
+    fn fail(&mut self, now: Instant, error: &io::Error) -> String {
+        let ran = self.running_since.take();
+        if ran.is_some_and(|since| now.duration_since(since) >= CURVE_STABLE) {
+            self.retries = 0;
+        }
+        let Some(wait) = CURVE_RETRIES.get(self.retries) else {
+            self.failure = Some(Failure::Final);
+            eprintln!("fans: pwm{} curve stopped for good: {error}", self.pwm);
+            return format!("{error}; off until the plan changes or astrad restarts");
+        };
+        self.retries += 1;
+        self.failure = Some(Failure::RetryAt(now + *wait));
+        eprintln!(
+            "fans: pwm{} curve stopped, trying again in {} s: {error}",
+            self.pwm,
+            wait.as_secs()
+        );
+        format!("{error}; it will be tried again")
     }
 
     fn release(&mut self, daemon: &Daemon) {
@@ -154,11 +209,14 @@ impl Channel {
     fn tick(
         &mut self,
         daemon: &Daemon,
+        now: Instant,
         temperatures: &TemperatureSnapshot,
         open: impl FnOnce() -> io::Result<Controller>,
     ) -> Option<FanState> {
-        if self.failure.is_some() {
-            return None;
+        match self.failure {
+            Some(Failure::Final) => return None,
+            Some(Failure::RetryAt(at)) if now < at => return None,
+            _ => {}
         }
         let tick = match &mut self.controller {
             Some(controller) => controller.tick_with_snapshot(temperatures),
@@ -172,6 +230,10 @@ impl Channel {
         };
         Some(match tick {
             Ok(tick) => {
+                if self.failure.take().is_some() {
+                    eprintln!("fans: pwm{} curve runs again", self.pwm);
+                }
+                self.running_since.get_or_insert(now);
                 if tick.reasserted && !self.contested {
                     eprintln!(
                         "fans: pwm{} was changed by something else; the curve set it again",
@@ -185,10 +247,8 @@ impl Channel {
                 }
             }
             Err(error) => {
-                let reason = error.to_string();
-                eprintln!("fans: pwm{} curve stopped: {reason}", self.pwm);
+                let reason = self.fail(now, &error);
                 self.release(daemon);
-                self.failure = Some(reason.clone());
                 FanState::Released { reason }
             }
         })
@@ -274,6 +334,7 @@ impl FanLoop {
     fn step(
         &mut self,
         daemon: &Daemon,
+        now: Instant,
         capture: impl FnOnce(&[FanCurve]) -> TemperatureSnapshot,
         mut open: impl FnMut(&FanCurve) -> io::Result<Controller>,
     ) {
@@ -333,7 +394,7 @@ impl FanLoop {
             {
                 continue;
             }
-            if let Some(state) = channel.tick(daemon, &temperatures, || open(curve)) {
+            if let Some(state) = channel.tick(daemon, now, &temperatures, || open(curve)) {
                 lock(&daemon.fans)[index].state = state;
             }
         }
@@ -350,9 +411,12 @@ pub fn run(daemon: &Daemon) {
     }
     loop {
         notify::watchdog();
-        runner.step(daemon, TemperatureSnapshot::capture, |curve| {
-            controller(daemon, curve)
-        });
+        runner.step(
+            daemon,
+            Instant::now(),
+            TemperatureSnapshot::capture,
+            |curve| controller(daemon, curve),
+        );
         if !signals::sleep(interval) {
             break;
         }
@@ -445,12 +509,15 @@ mod tests {
         };
         let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
         let mut runner = FanLoop::new(&daemon);
+        // Time stands still, so the failed curve is never due for another attempt.
+        let now = Instant::now();
         let step = |runner: &mut FanLoop, temperature: i32| {
             fs::write(cpu.join("temp1_input"), (temperature * 1000).to_string()).unwrap();
             // Every controller and sensor below targets only the fixture tree.
             assert!(lock(&daemon.fan_release_pending).is_empty());
             runner.step(
                 &daemon,
+                now,
                 |curves| TemperatureSnapshot::capture_at(root, curves),
                 |curve| {
                     CurveController::new(
@@ -497,6 +564,7 @@ mod tests {
         assert!(!daemon.thermal_hold.load(Ordering::Relaxed));
         runner.step(
             &daemon,
+            now,
             |_| panic!("idle plan polled sensors"),
             |_| panic!("opened PWM"),
         );
@@ -543,11 +611,13 @@ mod tests {
         let mut runner = FanLoop::new(&daemon);
         let mode = |pwm: u8| fs::read_to_string(fan.join(format!("pwm{pwm}_enable"))).unwrap();
         let duty = |pwm: u8| fs::read_to_string(fan.join(format!("pwm{pwm}"))).unwrap();
+        let now = Instant::now();
         // The modes of outputs 1 to 3 whenever a curve takes one over.
         let step = |runner: &mut FanLoop, broken: Option<u8>| {
             let mut seen = Vec::new();
             runner.step(
                 &daemon,
+                now,
                 |curves| TemperatureSnapshot::capture_at(root, curves),
                 |curve| {
                     seen.push((curve.channel, [mode(1), mode(2), mode(3)].concat()));
@@ -584,6 +654,147 @@ mod tests {
         assert_eq!((mode(2), mode(3)), ("5".into(), "1".into()));
         runner.release(&daemon);
         assert_eq!(mode(3), "5");
+    }
+
+    /// A daemon with one configured curve on pwm1, in a tree with a CPU sensor at 60 °C but
+    /// no fan chip. `second` runs the loop once, that many seconds after the start, and tells
+    /// whether the curve tried to take the output over.
+    struct Late {
+        dir: tempfile::TempDir,
+        daemon: Daemon,
+        runner: FanLoop,
+        start: Instant,
+    }
+
+    impl Late {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cpu = dir.path().join("hwmon0");
+            fs::create_dir(&cpu).unwrap();
+            fs::write(cpu.join("name"), "k10temp").unwrap();
+            fs::write(cpu.join("temp1_label"), "Tctl").unwrap();
+            fs::write(cpu.join("temp1_input"), "60000").unwrap();
+            let curve = serde_json::from_value(serde_json::json!({
+                "channel": 1, "sensor": {"chip":"k10temp", "label":"Tctl"},
+                "points":[{"celsius":40,"percent":50},{"celsius":80,"percent":100}]
+            }))
+            .unwrap();
+            let config = ServiceConfig {
+                state_file: dir.path().join("state.json"),
+                fan_curves: vec![curve],
+                ..ServiceConfig::default()
+            };
+            let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+            let runner = FanLoop::new(&daemon);
+            Self {
+                dir,
+                daemon,
+                runner,
+                start: Instant::now(),
+            }
+        }
+
+        fn load_driver(&self) {
+            let fan = self.dir.path().join("hwmon1");
+            fs::create_dir(&fan).unwrap();
+            fs::write(fan.join("name"), "nct6799").unwrap();
+            fs::write(fan.join("pwm1"), "100").unwrap();
+            self.set_mode("5");
+        }
+
+        fn set_mode(&self, mode: &str) {
+            fs::write(self.dir.path().join("hwmon1/pwm1_enable"), mode).unwrap();
+        }
+
+        fn second(&mut self, second: u64) -> bool {
+            let root = self.dir.path();
+            let mut opened = false;
+            self.runner.step(
+                &self.daemon,
+                self.start + Duration::from_secs(second),
+                |curves| TemperatureSnapshot::capture_at(root, curves),
+                |curve| {
+                    opened = true;
+                    CurveController::new(
+                        curve.clone(),
+                        HwmonTemperature::at(root, curve.sensor.clone()),
+                        HwmonPwm::at(root, curve.channel, Some(5))?,
+                    )
+                },
+            );
+            opened
+        }
+
+        fn attempts(&mut self, seconds: std::ops::Range<u64>) -> Vec<u64> {
+            seconds.filter(|second| self.second(*second)).collect()
+        }
+
+        fn state(&self) -> FanState {
+            self.daemon.fan_statuses()[0].state.clone()
+        }
+
+        fn released(&self, text: &str) -> bool {
+            matches!(self.state(), FanState::Released { reason } if reason.contains(text))
+        }
+    }
+
+    #[test]
+    fn a_failed_curve_is_tried_again_with_growing_waits_until_it_is_given_up() {
+        let mut late = Late::new();
+        assert_eq!(late.attempts(0..1000), [0, 10, 40, 100, 220, 520]);
+        assert!(late.released("tried again"));
+        assert_eq!(late.attempts(1000..5000), [1120]);
+        assert!(late.released("until the plan changes"));
+
+        // A new plan starts over.
+        let (_, mut plan) = late.daemon.fan_plan();
+        plan.curves[0].hysteresis_celsius = 4.0;
+        assert!(late.daemon.select_fan_plan(plan));
+        assert_eq!(late.attempts(5000..5020), [5000, 5010]);
+    }
+
+    #[test]
+    fn a_curve_starts_once_a_late_fan_driver_is_loaded() {
+        let mut late = Late::new();
+        assert_eq!(late.attempts(0..5), [0]);
+        late.load_driver();
+        assert_eq!(late.attempts(5..20), [10]);
+        assert!(matches!(late.state(), FanState::Active { percent: 75, .. }));
+
+        // It fails again at once (the chip is in a mode no curve may change): the waits go
+        // on where they were.
+        let broken = |late: &mut Late, second| {
+            late.set_mode("6");
+            assert!(!late.second(second), "the running curve noticed it");
+            assert!(late.released("tried again"));
+            late.set_mode("5");
+        };
+        broken(&mut late, 20);
+        assert_eq!(late.attempts(21..60), [50]);
+        // After running long enough they start from the beginning.
+        late.second(50 + CURVE_STABLE.as_secs() - 1);
+        broken(&mut late, 50 + CURVE_STABLE.as_secs());
+        assert_eq!(late.attempts(651..700), [660]);
+    }
+
+    #[test]
+    fn retries_wait_for_thermal_protection_and_detection() {
+        let mut late = Late::new();
+        late.second(0);
+        late.load_driver();
+        let temperature = late.dir.path().join("hwmon0/temp1_input");
+        fs::write(&temperature, "95000").unwrap();
+        assert!(late.attempts(1..30).is_empty());
+        fs::write(&temperature, "60000").unwrap();
+        late.daemon.probing.store(true, Ordering::SeqCst);
+        assert!(late.attempts(30..60).is_empty());
+        assert!(late.released("tried again"), "the failure stays visible");
+        late.daemon.probing.store(false, Ordering::SeqCst);
+        // An output that could not be handed back comes first as well.
+        late.daemon.track_release(250, &failure());
+        assert!(!late.second(60));
+        late.daemon.track_release(250, &Ok(()));
+        assert_eq!(late.attempts(61..70), [61]);
     }
 
     fn failure() -> io::Result<()> {
