@@ -1,6 +1,7 @@
 //! Board-specific hardware descriptions from `hardware/boards/`: which Super I/O fan
 //! input belongs to which physical header (and whether it drives a pump), and how the
 //! voltage inputs are named and scaled. Profiles match the DMI board name exactly.
+use crate::util::invalid_data as invalid;
 use astracore_types::BoardInfo;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -59,10 +60,6 @@ pub struct BoardProfile {
     pub verification: String,
     pub fan_headers: Vec<FanHeader>,
     pub voltages: Vec<VoltageInput>,
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl BoardProfile {

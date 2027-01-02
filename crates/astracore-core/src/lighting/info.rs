@@ -1,12 +1,13 @@
 //! Descriptive target information for front ends: device kind, supported effects and
-//! readiness. Only sysfs metadata and socket existence are checked; nothing is opened.
+//! readiness. Only sysfs metadata is read, and for the screen lianli-daemon is asked; no
+//! device node is opened and nothing is written.
 use super::{config::Device, runtime};
 use astracore_backends::ene_smbus;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io, os::unix::fs::FileTypeExt, path::Path, str::FromStr};
 
 /// A lighting effect: a controller built-in hardware mode. The names and Aura IDs come from
-/// the effect table of ASUS's own HAL (`AacHal_x64_MbMgr.dll`, see Research.md); each
+/// the effect table of ASUS's own HAL (`AacHal_x64_MbMgr.dll`); each
 /// effect stays experimental on a backend until it is confirmed on the hardware.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

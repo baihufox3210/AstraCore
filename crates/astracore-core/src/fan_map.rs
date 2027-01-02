@@ -165,10 +165,7 @@ pub fn fingerprint(board: Option<&BoardInfo>, controller: &str) -> String {
         board.map_or("", |b| b.vendor.as_str()),
         board.map_or("", |b| b.model.as_str())
     );
-    let hash = text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    });
-    format!("{hash:016x}")
+    crate::util::fnv1a(&text)
 }
 
 #[cfg(test)]

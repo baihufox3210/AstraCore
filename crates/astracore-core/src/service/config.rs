@@ -1,5 +1,6 @@
 //! The optional root-owned astrad configuration file.
-use super::{DEFAULT_GROUP, DEFAULT_SOCKET, DEFAULT_STATE, invalid};
+use super::{DEFAULT_GROUP, DEFAULT_SOCKET, DEFAULT_STATE};
+use crate::util::invalid_data as invalid;
 use crate::{
     cpu_profile::{self, FanPresets},
     fan_curve::FanCurve,

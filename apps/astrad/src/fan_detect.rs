@@ -2,14 +2,13 @@
 //! the firmware's own fan modes, detecting which fan inputs follow which output, confirming
 //! roles, and resetting to the system defaults.
 use crate::{
-    daemon::{Daemon, lock},
+    daemon::{Daemon, invalid, lock},
     fan_presets::{fan_hardware, fingerprint},
     signals,
 };
 use astracore_backends::fan_hwmon;
 use astracore_core::{
     cpu_profile::{self, FanPlan},
-    fan_curve::{HwmonPwm, PwmOutput},
     fan_map::{self, FULL_SPEED_PERCENT, FanMap, FanRole},
     fan_probe::{self, ProbeConfig, ProbeIo},
     service::ipc::{
@@ -38,16 +37,8 @@ fn pause_wait(interval: Duration) -> Duration {
     interval * 2 + Duration::from_secs(2)
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
-
 fn hwmon_root() -> &'static Path {
     Path::new(sysfs::HWMON)
-}
-
-fn percent(raw: u8) -> u8 {
-    ((u16::from(raw) * 100 + 127) / 255) as u8
 }
 
 /// The probe's view of the chip: sysfs, with the daemon recording firmware modes.
@@ -61,7 +52,7 @@ impl ProbeIo for SysfsIo<'_> {
             .pwm_channels
             .iter()
             .find(|channel| channel.channel == pwm)
-            .map(|channel| percent(channel.duty))
+            .map(|channel| fan_hwmon::duty_percent(channel.duty))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PWM output not available"))
     }
 
@@ -194,7 +185,7 @@ impl Daemon {
 
     /// Hand one output back to the firmware mode that was recorded for it.
     pub(crate) fn release_channel(&self, pwm: u8) -> io::Result<()> {
-        HwmonPwm::with_firmware_enable(pwm, self.firmware_enable(pwm))?.release()
+        fan_hwmon::restore_firmware_auto(hwmon_root(), pwm, self.firmware_enable(pwm))
     }
 
     /// As [`release_channel`](Self::release_channel), leaving a failure to the fan loop,
@@ -299,7 +290,7 @@ impl Daemon {
         let (mut plan, mut run) = (Vec::new(), Vec::new());
         for channel in &hardware.pwm_channels {
             let pwm = channel.channel;
-            let baseline = percent(channel.duty);
+            let baseline = fan_hwmon::duty_percent(channel.duty);
             let driven_by_astrad = channel.enable == 1 && driven.contains(&pwm);
             if roles
                 .get(&pwm)
@@ -361,9 +352,21 @@ impl Daemon {
         self.loop_paused.store(false, Ordering::SeqCst);
         self.probing.store(true, Ordering::SeqCst);
         let daemon = self.clone();
-        thread::spawn(move || run_detection(&daemon, &run));
+        *lock(&self.detection) = Some(thread::spawn(move || run_detection(&daemon, &run)));
         result.executed = true;
         Ok(result)
+    }
+
+    /// Wait for a running detection, which notices the shutdown by itself, to hand back the
+    /// output it raised. Without this the process could end before it does.
+    pub fn finish_detection(&self) {
+        // Not in the condition, which would hold the lock meanwhile.
+        let running = lock(&self.detection).take();
+        if let Some(running) = running {
+            let _ = running.join();
+            // The fan loop, which retries failed handoffs, has already ended.
+            self.retry_releases();
+        }
     }
 
     /// Remove user overrides and select the configuration's plan. Preview and execute
@@ -806,6 +809,21 @@ mod tests {
         assert_eq!(saved().fan_fingerprint.as_deref(), Some("there"));
         assert_eq!(saved().firmware_enable, BTreeMap::from([(3, 4)]));
         assert!(saved().fan_roles.is_empty());
+    }
+
+    #[test]
+    fn a_shutdown_waits_for_a_running_detection() {
+        let (daemon, _directory) = crate::daemon::tests::daemon("finish");
+        daemon.finish_detection();
+        let daemon = Arc::new(daemon);
+        let worker = daemon.clone();
+        daemon.probing.store(true, Ordering::SeqCst);
+        *lock(&daemon.detection) = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            worker.probing.store(false, Ordering::SeqCst);
+        }));
+        daemon.finish_detection();
+        assert!(!daemon.probing.load(Ordering::SeqCst));
     }
 
     #[test]

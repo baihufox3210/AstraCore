@@ -6,8 +6,8 @@ use crate::{
     board::{self, BoardProfile, FanKind},
     fan_curve::TemperatureSnapshot,
     service::ipc::{
-        CpuFrequency, CpuSummary, CpuUsage, FanHeaderReading, LabeledValue, MemoryUsage,
-        PwmControl, PwmReading, Telemetry,
+        CpuFrequency, CpuSummary, CpuUsage, FanHeaderReading, GpuReading, LabeledValue,
+        MemoryUsage, PwmControl, PwmReading, Telemetry,
     },
 };
 use astracore_backends::{
@@ -385,7 +385,7 @@ fn fan_headers(
                     .find(|pwm| pwm.channel == channel)
                     .map(|pwm| PwmReading {
                         channel: pwm.channel,
-                        percent: ((u16::from(pwm.duty) * 100 + 127) / 255) as u8,
+                        percent: fan_hwmon::duty_percent(pwm.duty),
                         enable: pwm.enable,
                         control: if pwm.enable == 1 {
                             PwmControl::Manual
@@ -408,8 +408,8 @@ fn fan_headers(
     (connected, unused)
 }
 
-/// Keep an open session for the daemon's lifetime. A missing library or driver
-/// gets occasional retries on demand, so it can appear after boot.
+/// Keep an open session while it works. A missing library or driver, or a session that
+/// stopped working, gets occasional retries on demand, so it can appear after boot.
 #[derive(Default)]
 enum NvmlSession {
     #[default]
@@ -423,12 +423,22 @@ enum NvmlSession {
 }
 
 impl NvmlSession {
+    /// Close a session that stopped working; it is opened again after the first wait.
+    fn lose(&mut self, now: Instant, reason: String) {
+        *self = Self::Missing {
+            next: now + Duration::from_secs(Self::RETRY_SECS[0]),
+            attempt: 1,
+            reason,
+        };
+    }
+
+    const RETRY_SECS: [u64; 4] = [5, 15, 30, 60];
+
     fn get(
         &mut self,
         now: Instant,
         open: impl FnOnce() -> io::Result<Nvml>,
     ) -> Result<&Nvml, &str> {
-        const RETRY_SECS: [u64; 4] = [5, 15, 30, 60];
         let retry = match self {
             Self::New => Some(0),
             Self::Missing { next, attempt, .. } if now >= *next => Some(*attempt),
@@ -438,8 +448,8 @@ impl NvmlSession {
             *self = match open() {
                 Ok(nvml) => Self::Ready(nvml),
                 Err(error) => Self::Missing {
-                    next: now + Duration::from_secs(RETRY_SECS[attempt]),
-                    attempt: (attempt + 1).min(RETRY_SECS.len() - 1),
+                    next: now + Duration::from_secs(Self::RETRY_SECS[attempt]),
+                    attempt: (attempt + 1).min(Self::RETRY_SECS.len() - 1),
                     reason: error.to_string(),
                 },
             };
@@ -620,6 +630,28 @@ impl Sampler {
         reading
     }
 
+    fn read_gpus(
+        &mut self,
+        now: Instant,
+        open: impl FnOnce() -> io::Result<Nvml>,
+    ) -> Result<Vec<GpuReading>, String> {
+        let nvml = self.nvml.get(now, open)?;
+        match nvml.read() {
+            Ok(mut gpus) => {
+                for gpu in &mut gpus {
+                    let index = gpu.index;
+                    gpu.set_slow(self.slow_gpu.get(now, index, || nvml.read_slow(index)));
+                }
+                Ok(gpus)
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.nvml.lose(now, reason.clone());
+                Err(reason)
+            }
+        }
+    }
+
     /// Take every reading; only the GPU's fans and maximum clock may be up to 3 s old.
     /// Unavailable sources are left empty and listed in `errors`; the caller fills in
     /// profile and fan-curve fields.
@@ -642,17 +674,9 @@ impl Sampler {
             &mut self.seen,
             &controllers,
         );
-        let now = Instant::now();
-        let (gpus, gpu_error) = match self.nvml.get(now, Nvml::open) {
-            Ok(nvml) => {
-                let mut gpus = nvml.read();
-                for gpu in &mut gpus {
-                    let index = gpu.index;
-                    gpu.set_slow(self.slow_gpu.get(now, index, || nvml.read_slow(index)));
-                }
-                (gpus, None)
-            }
-            Err(reason) => (Vec::new(), Some(reason.to_owned())),
+        let (gpus, gpu_error) = match self.read_gpus(Instant::now(), Nvml::open) {
+            Ok(gpus) => (gpus, None),
+            Err(reason) => (Vec::new(), Some(reason)),
         };
         Telemetry {
             mode: None,
@@ -870,6 +894,23 @@ mod tests {
             assert_eq!(attempts, expected);
             assert_eq!(reason, format!("unavailable {expected}"));
         }
+    }
+
+    #[test]
+    fn a_session_that_stopped_working_is_opened_again_after_a_wait() {
+        let mut session = NvmlSession::default();
+        let start = Instant::now();
+        session.lose(start, "GPU is lost".to_owned());
+        let early = start + Duration::from_secs(4);
+        let reason = session.get(early, || panic!("opened too early")).err();
+        assert_eq!(reason, Some("GPU is lost"));
+        let mut opened = false;
+        let reason = session.get(start + Duration::from_secs(5), || {
+            opened = true;
+            Err(io::Error::other("still gone"))
+        });
+        assert_eq!(reason.err(), Some("still gone"));
+        assert!(opened);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Persistent host-local configuration; no hardware writes.
+use crate::util::{fnv1a, invalid_data as invalid};
 use astracore_backends::{aura_hid, ene_smbus};
 use astracore_types::Rgb;
 use serde::{Deserialize, Serialize};
@@ -54,18 +55,9 @@ pub enum Device {
     },
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
 fn fingerprint(value: &str) -> String {
     // Stable host binding, not an authentication mechanism. Do not persist the machine-id itself.
-    let hash = value
-        .trim()
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
-    format!("{hash:016x}")
+    fnv1a(value.trim())
 }
 pub fn host() -> io::Result<String> {
     let value = fs::read_to_string("/etc/machine-id")?;

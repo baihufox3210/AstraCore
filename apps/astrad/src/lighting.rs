@@ -1,6 +1,6 @@
 //! Lighting requests: individual and Sync modes, per-target status and boot restore.
 use crate::{
-    daemon::{Daemon, lock, read_config},
+    daemon::{Daemon, invalid, lock, read_config},
     signals,
 };
 use astracore_core::{
@@ -49,12 +49,16 @@ fn owner(caller: u32) -> Option<u32> {
 
 fn check_brightness(desired: &LightingState) -> io::Result<()> {
     if desired.brightness > 100 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "brightness must be 0..100",
-        ));
+        return Err(invalid("brightness must be 0..100"));
     }
     Ok(())
+}
+
+fn check_target(config: &Config, alias: &str) -> io::Result<()> {
+    if config.targets.contains_key(alias) {
+        return Ok(());
+    }
+    Err(invalid(format!("unknown target: {alias}")))
 }
 
 fn aliases(config: &Config) -> Vec<&str> {
@@ -65,10 +69,12 @@ impl Daemon {
     /// Plan every job separately, so one unresolvable target does not block the others,
     /// then (with `execute`) write the planned ones. The caller holds the lighting lock.
     fn run_jobs(&self, config: &Config, jobs: &[Job], execute: bool) -> Vec<TargetResult> {
+        let planner = lighting::Planner::new(config);
         let plans: Vec<_> = jobs
             .iter()
-            .map(|(alias, desired)| {
-                lighting::plan(config, &fit(config, alias, *desired).request(alias))
+            .map(|(alias, desired)| match &planner {
+                Ok(planner) => planner.plan(&fit(config, alias, *desired).request(alias)),
+                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
             })
             .collect();
         let results: Vec<_> = jobs
@@ -149,141 +155,25 @@ impl Daemon {
             .map(|error| error.to_string())
     }
 
-    /// Individual request for one alias or `all`; switches to individual mode when executed.
-    pub fn set_lighting(
+    /// The course of every lighting request. `decide` gets the recorded state, and the same
+    /// state bound to this configuration; it returns what to write and the mode a preview
+    /// reports. After writing, `record` enters the request in the state: also for failed
+    /// targets, so boot restore retries them.
+    fn change_lighting(
         &self,
         lighting_config: PathBuf,
         caller: u32,
-        request: &Request,
         execute: bool,
+        decide: impl FnOnce(&Config, &State, State) -> io::Result<(Vec<Job>, LightingMode)>,
+        record: impl FnOnce(&Config, &mut State, &[TargetResult]) -> io::Result<()>,
     ) -> io::Result<LightingResult> {
         let _hardware = lock(&self.hardware);
         let owner = owner(caller);
         let config = read_config(&lighting_config, owner)?;
-        let desired = LightingState::from(request);
-        check_brightness(&desired)?;
-        let selected: Vec<&str> = match request.target() {
-            ALL => aliases(&config),
-            alias if config.targets.contains_key(alias) => vec![alias],
-            alias => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unknown target: {alias}"),
-                ));
-            }
-        };
-        // A target's own setting must be one it can show (only Sync settings fall back).
-        if let Some(alias) = selected
-            .iter()
-            .find(|alias| !info::supports(&config.targets[**alias].device, desired.effect))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("{alias} does not support the {} effect", desired.effect),
-            ));
-        }
-        let jobs: Vec<Job> = selected
-            .iter()
-            .map(|alias| ((*alias).to_owned(), desired))
-            .collect();
-        self.clear_old_lighting_diagnostics(&lighting_config, execute);
-        let targets = self.run_jobs(&config, &jobs, execute);
-        let mut state = lock(&self.state);
-        if !execute {
-            return Ok(LightingResult {
-                executed: false,
-                targets,
-                persist_error: None,
-                mode: state.lighting_mode,
-            });
-        }
-        // Record the desired state even for failed targets so boot restore retries them.
-        state.bind_lighting_config(lighting_config, owner);
-        // In Sync mode the target keeps its own settings from now on (it turns custom);
-        // the others go on following Sync. Otherwise this is individual mode as before.
-        let stay_in_sync = state.lighting_mode == LightingMode::Sync && state.sync.is_some();
-        if !stay_in_sync {
-            state.switch_lighting_mode(LightingMode::Individual, aliases(&config))?;
-        }
-        for target in &targets {
-            state.lighting.insert(target.alias.clone(), desired);
-            if stay_in_sync {
-                state.lighting_custom.insert(target.alias.clone());
-            }
-        }
-        Ok(LightingResult {
-            executed: true,
-            targets,
-            persist_error: self.save(&state),
-            mode: state.lighting_mode,
-        })
-    }
-
-    /// One setting for every target; switches to Sync mode when executed.
-    pub fn set_sync(
-        &self,
-        lighting_config: PathBuf,
-        caller: u32,
-        desired: LightingState,
-        execute: bool,
-    ) -> io::Result<LightingResult> {
-        let _hardware = lock(&self.hardware);
-        let owner = owner(caller);
-        let config = read_config(&lighting_config, owner)?;
-        check_brightness(&desired)?;
-        // Targets with settings of their own (custom) keep them; see `State::record_sync`.
-        let mut next = lock(&self.state).clone();
-        next.bind_lighting_config(lighting_config.clone(), owner);
-        let followers = next.sync_followers(aliases(&config));
-        let jobs: Vec<Job> = followers
-            .into_iter()
-            .map(|alias| (alias, desired))
-            .collect();
-        self.clear_old_lighting_diagnostics(&lighting_config, execute);
-        let targets = self.run_jobs(&config, &jobs, execute);
-        let mut state = lock(&self.state);
-        if !execute {
-            return Ok(LightingResult {
-                executed: false,
-                targets,
-                persist_error: None,
-                mode: state.lighting_mode,
-            });
-        }
-        state.bind_lighting_config(lighting_config, owner);
-        state.record_sync(desired, aliases(&config));
-        Ok(LightingResult {
-            executed: true,
-            targets,
-            persist_error: self.save(&state),
-            mode: state.lighting_mode,
-        })
-    }
-
-    /// Switch between Sync and individual mode, showing the settings recorded for it.
-    pub fn set_lighting_mode(
-        &self,
-        lighting_config: PathBuf,
-        caller: u32,
-        mode: LightingMode,
-        execute: bool,
-    ) -> io::Result<LightingResult> {
-        let _hardware = lock(&self.hardware);
-        let owner = owner(caller);
-        let config = read_config(&lighting_config, owner)?;
-        let transition = |state: &mut State| {
-            state.bind_lighting_config(lighting_config.clone(), owner);
-            state.switch_lighting_mode(mode, aliases(&config))
-        };
-        let mut next = lock(&self.state).clone();
-        transition(&mut next)?;
-        let jobs: Vec<Job> = aliases(&config)
-            .into_iter()
-            .filter_map(|alias| {
-                next.desired(alias)
-                    .map(|desired| (alias.to_owned(), desired))
-            })
-            .collect();
+        let recorded = lock(&self.state).clone();
+        let mut bound = recorded.clone();
+        bound.bind_lighting_config(lighting_config.clone(), owner);
+        let (jobs, mode) = decide(&config, &recorded, bound)?;
         self.clear_old_lighting_diagnostics(&lighting_config, execute);
         let targets = self.run_jobs(&config, &jobs, execute);
         if !execute {
@@ -295,13 +185,127 @@ impl Daemon {
             });
         }
         let mut state = lock(&self.state);
-        transition(&mut state)?;
+        state.bind_lighting_config(lighting_config, owner);
+        record(&config, &mut state, &targets)?;
         Ok(LightingResult {
             executed: true,
             targets,
             persist_error: self.save(&state),
             mode: state.lighting_mode,
         })
+    }
+
+    /// Individual request for one alias or `all`; switches to individual mode when executed.
+    pub fn set_lighting(
+        &self,
+        lighting_config: PathBuf,
+        caller: u32,
+        request: &Request,
+        execute: bool,
+    ) -> io::Result<LightingResult> {
+        let desired = LightingState::from(request);
+        self.change_lighting(
+            lighting_config,
+            caller,
+            execute,
+            |config, recorded, _| {
+                check_brightness(&desired)?;
+                let selected: Vec<&str> = match request.target() {
+                    ALL => aliases(config),
+                    alias => {
+                        check_target(config, alias)?;
+                        vec![alias]
+                    }
+                };
+                // A target's own setting must be one it can show (only Sync settings fall
+                // back).
+                if let Some(alias) = selected
+                    .iter()
+                    .find(|alias| !info::supports(&config.targets[**alias].device, desired.effect))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{alias} does not support the {} effect", desired.effect),
+                    ));
+                }
+                let jobs = selected
+                    .iter()
+                    .map(|alias| ((*alias).to_owned(), desired))
+                    .collect();
+                Ok((jobs, recorded.lighting_mode))
+            },
+            |config, state, targets| {
+                // In Sync mode the target keeps its own settings from now on (it turns
+                // custom); the others go on following Sync. Otherwise this is individual mode
+                // as before.
+                let stay_in_sync =
+                    state.lighting_mode == LightingMode::Sync && state.sync.is_some();
+                if !stay_in_sync {
+                    state.switch_lighting_mode(LightingMode::Individual, aliases(config))?;
+                }
+                for target in targets {
+                    state.lighting.insert(target.alias.clone(), desired);
+                    if stay_in_sync {
+                        state.lighting_custom.insert(target.alias.clone());
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// One setting for every target; switches to Sync mode when executed.
+    pub fn set_sync(
+        &self,
+        lighting_config: PathBuf,
+        caller: u32,
+        desired: LightingState,
+        execute: bool,
+    ) -> io::Result<LightingResult> {
+        self.change_lighting(
+            lighting_config,
+            caller,
+            execute,
+            |config, recorded, bound| {
+                check_brightness(&desired)?;
+                // Targets with settings of their own (custom) keep them; see
+                // `State::record_sync`.
+                let jobs = bound
+                    .sync_followers(aliases(config))
+                    .into_iter()
+                    .map(|alias| (alias, desired))
+                    .collect();
+                Ok((jobs, recorded.lighting_mode))
+            },
+            |config, state, _| {
+                state.record_sync(desired, aliases(config));
+                Ok(())
+            },
+        )
+    }
+
+    /// Switch between Sync and individual mode, showing the settings recorded for it.
+    pub fn set_lighting_mode(
+        &self,
+        lighting_config: PathBuf,
+        caller: u32,
+        mode: LightingMode,
+        execute: bool,
+    ) -> io::Result<LightingResult> {
+        self.change_lighting(
+            lighting_config,
+            caller,
+            execute,
+            |config, _, mut next| {
+                next.switch_lighting_mode(mode, aliases(config))?;
+                let jobs = aliases(config)
+                    .into_iter()
+                    .filter_map(|alias| Some((alias.to_owned(), next.desired(alias)?)))
+                    .collect();
+                Ok((jobs, mode))
+            },
+            |config, state, _| state.switch_lighting_mode(mode, aliases(config)),
+        )
     }
 
     /// Make one target follow Sync or keep its own settings. Every target whose shown
@@ -314,48 +318,25 @@ impl Daemon {
         source: LightingSource,
         execute: bool,
     ) -> io::Result<LightingResult> {
-        let _hardware = lock(&self.hardware);
-        let owner = owner(caller);
-        let config = read_config(&lighting_config, owner)?;
-        if !config.targets.contains_key(target) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unknown target: {target}"),
-            ));
-        }
-        let transition = |state: &mut State| {
-            state.bind_lighting_config(lighting_config.clone(), owner);
-            state.set_lighting_source(target, source, aliases(&config))
-        };
-        let before = lock(&self.state).clone();
-        let mut next = before.clone();
-        transition(&mut next)?;
-        let jobs: Vec<Job> = aliases(&config)
-            .into_iter()
-            .filter_map(|alias| {
-                let desired = next.desired(alias)?;
-                (alias == target || before.desired(alias) != Some(desired))
-                    .then(|| (alias.to_owned(), desired))
-            })
-            .collect();
-        self.clear_old_lighting_diagnostics(&lighting_config, execute);
-        let targets = self.run_jobs(&config, &jobs, execute);
-        if !execute {
-            return Ok(LightingResult {
-                executed: false,
-                targets,
-                persist_error: None,
-                mode: next.lighting_mode,
-            });
-        }
-        let mut state = lock(&self.state);
-        transition(&mut state)?;
-        Ok(LightingResult {
-            executed: true,
-            targets,
-            persist_error: self.save(&state),
-            mode: state.lighting_mode,
-        })
+        self.change_lighting(
+            lighting_config,
+            caller,
+            execute,
+            |config, recorded, mut next| {
+                check_target(config, target)?;
+                next.set_lighting_source(target, source, aliases(config))?;
+                let jobs = aliases(config)
+                    .into_iter()
+                    .filter_map(|alias| {
+                        let desired = next.desired(alias)?;
+                        (alias == target || recorded.desired(alias) != Some(desired))
+                            .then(|| (alias.to_owned(), desired))
+                    })
+                    .collect();
+                Ok((jobs, next.lighting_mode))
+            },
+            |config, state, _| state.set_lighting_source(target, source, aliases(config)),
+        )
     }
 
     /// Every configured target with its recorded settings, effects and readiness.
@@ -785,6 +766,166 @@ mod tests {
             drop(writing);
             assert_eq!(restore.join().unwrap().output, blue);
         });
+    }
+
+    /// The lighting requests in every mode, on targets no machine has: each write fails
+    /// while it is planned, and the settings are recorded all the same.
+    #[test]
+    fn requests_write_and_record_what_their_mode_asks_for() {
+        use LightingMode::{Individual, Sync};
+        const GREEN: [u8; 3] = [0, 255, 0];
+        const BLUE: [u8; 3] = [0, 0, 255];
+        let (daemon, directory) = daemon("requests");
+        let path = directory.0.join("lighting.json");
+        let hid = "astracore-test-missing".to_owned();
+        let targets = [
+            (
+                "fans",
+                Device::AuraArgb {
+                    physical_path: hid.clone(),
+                    headers: vec![0],
+                },
+            ),
+            ("keyboard", Device::ScopeKeyboard { physical_path: hid }),
+        ];
+        let config = Config {
+            schema_version: 1,
+            host_fingerprint: Some(config::host().unwrap()),
+            targets: targets
+                .map(|(alias, device)| (alias.to_owned(), target(device)))
+                .into(),
+        };
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let state = || lock(&daemon.state).clone();
+        // Aliases and colors written, and the mode reported.
+        let run = |call: &dyn Fn(bool) -> io::Result<LightingResult>| {
+            let before = state();
+            let preview = call(false).unwrap();
+            assert!(!preview.executed);
+            assert_eq!(state(), before, "a preview records nothing");
+            let result = call(true).unwrap();
+            assert!(result.executed && result.persist_error.is_none());
+            assert_eq!(result.targets, preview.targets);
+            assert!(result.targets.iter().all(|target| target.error.is_some()));
+            assert_eq!(result.mode, state().lighting_mode);
+            let saved = State::load(&daemon.config.state_file).unwrap();
+            assert_eq!(
+                (&saved.lighting, saved.sync, &saved.lighting_custom),
+                (&state().lighting, state().sync, &state().lighting_custom)
+            );
+            let written: Vec<_> = result
+                .targets
+                .into_iter()
+                .map(|target| (target.alias, target.output))
+                .collect();
+            (written, preview.mode, result.mode)
+        };
+        let wrote = |targets: &[(&str, [u8; 3])]| -> Vec<(String, [u8; 3])> {
+            targets
+                .iter()
+                .map(|(alias, rgb)| ((*alias).to_owned(), *rgb))
+                .collect()
+        };
+        let own = || -> Vec<(String, [u8; 3])> {
+            let recorded = state().lighting.into_iter();
+            recorded.map(|(alias, own)| (alias, own.rgb)).collect()
+        };
+        let custom = || state().lighting_custom.into_iter().collect::<Vec<_>>();
+        let set = |alias: &str, rgb| {
+            run(&|execute| daemon.set_lighting(path.clone(), 0, &Request::new(alias, rgb), execute))
+        };
+        let sync = |rgb| {
+            let desired = LightingState { rgb, ..RED };
+            run(&|execute| daemon.set_sync(path.clone(), 0, desired, execute))
+        };
+        let mode = |mode| run(&|execute| daemon.set_lighting_mode(path.clone(), 0, mode, execute));
+        let source = |alias: &str, source| {
+            run(&|execute| daemon.set_lighting_source(path.clone(), 0, alias, source, execute))
+        };
+
+        // Nothing is recorded for Sync yet.
+        assert!(
+            daemon
+                .set_lighting_mode(path.clone(), 0, Sync, true)
+                .is_err()
+        );
+        let follow = LightingSource::Sync;
+        let refused = daemon.set_lighting_source(path.clone(), 0, "fans", follow, true);
+        assert!(refused.is_err());
+        assert_eq!(state(), State::default());
+
+        let red = RED.rgb;
+        assert_eq!(
+            set("keyboard", red),
+            (wrote(&[("keyboard", red)]), Individual, Individual)
+        );
+        // A target with settings of its own keeps them.
+        assert_eq!(sync(BLUE), (wrote(&[("fans", BLUE)]), Individual, Sync));
+        assert_eq!(custom(), ["keyboard"]);
+        assert_eq!(
+            source("keyboard", LightingSource::Sync),
+            (wrote(&[("keyboard", BLUE)]), Sync, Sync)
+        );
+        assert!(custom().is_empty());
+        // Set while following Sync, a target turns custom; the other goes on following.
+        assert_eq!(set("fans", GREEN), (wrote(&[("fans", GREEN)]), Sync, Sync));
+        assert_eq!(custom(), ["fans"]);
+        assert_eq!(own(), wrote(&[("fans", GREEN), ("keyboard", red)]));
+        assert_eq!(
+            mode(Individual),
+            (
+                wrote(&[("fans", GREEN), ("keyboard", red)]),
+                Individual,
+                Individual
+            )
+        );
+        // From individual mode this also switches to Sync.
+        assert_eq!(
+            source("fans", LightingSource::Sync),
+            (wrote(&[("fans", BLUE)]), Sync, Sync)
+        );
+        assert_eq!(custom(), ["keyboard"]);
+        assert_eq!(
+            mode(Sync),
+            (wrote(&[("fans", BLUE), ("keyboard", BLUE)]), Sync, Sync)
+        );
+        assert!(custom().is_empty());
+        assert_eq!(
+            set(ALL, GREEN),
+            (wrote(&[("fans", GREEN), ("keyboard", GREEN)]), Sync, Sync)
+        );
+
+        // Refused requests change nothing.
+        let before = state();
+        let bright = Request::new("fans", red).brightness(101);
+        let rainbow = Request::new(ALL, red).effect(Effect::Rainbow);
+        for request in [bright, rainbow, Request::new("unknown", red)] {
+            assert!(
+                daemon
+                    .set_lighting(path.clone(), 0, &request, true)
+                    .is_err()
+            );
+        }
+        let bright = LightingState {
+            brightness: 101,
+            ..RED
+        };
+        assert!(daemon.set_sync(path.clone(), 0, bright, true).is_err());
+        let unknown = daemon.set_lighting_source(path.clone(), 0, "unknown", follow, true);
+        assert!(unknown.is_err());
+        assert_eq!(state(), before);
+
+        // Errors belong to one configuration.
+        assert_eq!(lock(&daemon.lighting_errors).len(), 2);
+        let other = directory.0.join("other.json");
+        fs::copy(&path, &other).unwrap();
+        daemon
+            .set_lighting(other.clone(), 0, &Request::new("fans", red), true)
+            .unwrap();
+        assert_eq!(lock(&daemon.lighting_errors).len(), 1);
+        assert_eq!(state().lighting_config, Some(other));
+        assert_eq!(own(), wrote(&[("fans", red)]));
     }
 
     fn target(device: Device) -> Target {

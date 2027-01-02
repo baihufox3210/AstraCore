@@ -6,7 +6,7 @@
 //! Nothing here assumes a particular board. The fan chip's outputs are read from hwmon; what
 //! is connected to them comes from the board profile (when one exists), from what the user
 //! confirmed, and from the last detection.
-use crate::daemon::{Daemon, lock};
+use crate::daemon::{Daemon, invalid, lock};
 use astracore_backends::fan_hwmon;
 use astracore_core::{
     cpu_profile::{self, FanPlan, FanPresets, MAX_USER_PRESETS, Mode},
@@ -27,10 +27,6 @@ use std::{collections::BTreeMap, io, path::Path, sync::atomic::Ordering};
 /// `FanCurve::validate`).
 const MIN_CELSIUS: f64 = -20.0;
 const MAX_HYSTERESIS_CELSIUS: f64 = 10.0;
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
 
 /// Read one supported fan chip and keep the observations for the whole request.
 pub(crate) fn fan_hardware() -> io::Result<fan_hwmon::FanController> {

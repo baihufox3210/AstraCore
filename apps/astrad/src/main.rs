@@ -100,6 +100,7 @@ fn run(args: Args) -> io::Result<()> {
     for handle in [fans, restore, profile].into_iter().flatten() {
         let _ = handle.join();
     }
+    daemon.finish_detection();
     eprintln!("astrad stopped");
     served
 }

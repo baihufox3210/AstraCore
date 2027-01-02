@@ -219,16 +219,27 @@ impl Nvml {
     }
 
     /// Readings for every GPU without the values of [`SlowReading`], which
-    /// [`read_slow`](Self::read_slow) takes; an empty list when there is no GPU.
-    pub fn read(&self) -> Vec<GpuReading> {
+    /// [`read_slow`](Self::read_slow) takes; an empty list when there is no GPU. An error
+    /// means that the session does not work any more, e.g. after a GPU fell off the bus, and
+    /// has to be opened again.
+    pub fn read(&self) -> io::Result<Vec<GpuReading>> {
         let mut count: c_uint = 0;
         // SAFETY: count points to a valid c_uint.
-        if unsafe { (self.api.count)(&mut count) } != SUCCESS {
-            return Vec::new();
+        let status = unsafe { (self.api.count)(&mut count) };
+        if status != SUCCESS {
+            return Err(io::Error::other(format!(
+                "NVML stopped working (code {status})"
+            )));
         }
-        (0..count)
+        let gpus: Vec<_> = (0..count)
             .filter_map(|index| self.read_device(index))
-            .collect()
+            .collect();
+        if gpus.is_empty() && count > 0 {
+            return Err(io::Error::other(format!(
+                "NVML lists {count} GPUs but none of them answers"
+            )));
+        }
+        Ok(gpus)
     }
 
     fn device(&self, index: u32) -> Option<Device> {
@@ -351,6 +362,84 @@ mod tests {
         assert_eq!(std::mem::size_of::<Memory>(), 24);
         assert_eq!(std::mem::size_of::<FanSpeedInfo>(), 12);
         assert_eq!(FAN_SPEED_INFO_V1, 0x0100_000c);
+    }
+
+    /// A session whose GPU count is `COUNT`, or fails with a negative one; only the first
+    /// `ALIVE` GPUs answer.
+    fn session<const COUNT: i32, const ALIVE: u32>() -> Nvml {
+        unsafe extern "C" fn shutdown() -> Ret {
+            SUCCESS
+        }
+        unsafe extern "C" fn count<const COUNT: i32>(out: *mut c_uint) -> Ret {
+            let Ok(count) = c_uint::try_from(COUNT) else {
+                return -COUNT;
+            };
+            // SAFETY: the caller passes a valid pointer, as in every function here.
+            unsafe { *out = count };
+            SUCCESS
+        }
+        unsafe extern "C" fn handle<const ALIVE: u32>(index: c_uint, _: *mut Device) -> Ret {
+            if index < ALIVE { SUCCESS } else { 15 }
+        }
+        unsafe extern "C" fn name(_: Device, _: *mut c_char, _: c_uint) -> Ret {
+            3
+        }
+        unsafe extern "C" fn value(_: Device, out: *mut c_uint) -> Ret {
+            // SAFETY: as above.
+            unsafe { *out = 1 };
+            SUCCESS
+        }
+        unsafe extern "C" fn value_of(_: Device, argument: c_uint, out: *mut c_uint) -> Ret {
+            // SAFETY: as above.
+            unsafe { *out = 40 + argument };
+            SUCCESS
+        }
+        unsafe extern "C" fn utilization(_: Device, _: *mut Utilization) -> Ret {
+            3
+        }
+        unsafe extern "C" fn memory(_: Device, _: *mut Memory) -> Ret {
+            3
+        }
+        // SAFETY: any library will do, as the session closes it when it is dropped.
+        let library = unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW) };
+        assert!(!library.is_null());
+        Nvml {
+            library,
+            api: Api {
+                shutdown,
+                count: count::<COUNT>,
+                handle: handle::<ALIVE>,
+                name,
+                temperature: value_of,
+                utilization,
+                power: value,
+                power_limit: value,
+                clock: value_of,
+                max_clock: value_of,
+                memory,
+                pstate: value,
+                pcie_generation: value,
+                pcie_width: value,
+                num_fans: value,
+                fan_speed: value_of,
+                target_fan_speed: None,
+                fan_rpm: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_session_that_stopped_working_is_an_error_not_an_empty_list() {
+        assert_eq!(session::<0, 0>().read().unwrap(), []);
+        let gpus = session::<2, 1>().read().unwrap();
+        assert_eq!(gpus.len(), 1, "a GPU that answers is still shown");
+        assert_eq!(gpus[0].temperature_celsius, Some(40));
+        assert_eq!(session::<1, 1>().read_slow(0).fans[0].percent, Some(40));
+        let lost = session::<1, 0>().read().unwrap_err();
+        assert!(lost.to_string().contains("none of them answers"));
+        let broken = session::<-15, 0>().read().unwrap_err();
+        assert!(broken.to_string().contains("code 15"));
+        assert_eq!(session::<1, 0>().read_slow(0), SlowReading::default());
     }
 
     #[test]

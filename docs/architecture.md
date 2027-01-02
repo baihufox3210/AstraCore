@@ -6,10 +6,10 @@ lighting orchestration; applications own argument parsing and presentation.
 
 | Module | Responsibility |
 |---|---|
-| `apps/AstraCore/src/cli.rs` | Clap command schema; colors, addresses and payloads are parsed here |
-| `apps/AstraCore/src/commands/` | Presentation per area: `system`, `fans`, `profile`, `lighting` (named), `diagnostics` (raw) |
-| `apps/AstraCore/src/output.rs` | Shared JSON envelope, warnings, hex formatting and value parsers |
-| `astracore_core::lighting` | `Store`, `Request`, `plan`/`execute`, `discover_interfaces`, color helpers |
+| `apps/astra/src/cli.rs` | Clap command schema; colors, addresses and payloads are parsed here |
+| `apps/astra/src/commands/` | Presentation per area: `system`, `fans`, `profile`, `lighting` (named), `diagnostics` (raw) |
+| `apps/astra/src/output.rs` | Shared JSON envelope, warnings, hex formatting and value parsers |
+| `astracore_core::lighting` | `Store`, `Request`, `plan`/`Planner`/`execute`, `discover_interfaces`, color helpers |
 | `astracore_core::lighting::config` | Configuration schema, host validation, atomic storage |
 | `astracore_core::lighting::info` | Target kind, supported effects and readiness for front ends |
 | `lighting::runtime` (internal) | Resolve native device identities and dispatch backends |
