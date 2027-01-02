@@ -7,7 +7,7 @@ CPU, plus an optional fan-curve preset:
 | Profile | governor | EPP | boost | fans |
 |---|---|---|---|---|
 | `silent` | `powersave` | `power` | off | preset `silent`, if defined |
-| `balanced` | `powersave` | `balance_performance` | on | default curves |
+| `balanced` | `powersave` | `balance_performance` | on | preset `balanced`, if defined |
 | `performance` | `powersave` | `performance` | on | preset `performance`, if defined |
 | `custom` | any allowed | any allowed | on/off | any defined preset, or default |
 
@@ -43,17 +43,20 @@ EPP, because a governor switch changes the effective EPP) and the error reports
 whether the restore succeeded. Other cpufreq drivers or `amd_pstate` modes are
 reported as unsupported; nothing is written. Without a recorded profile, the daemon
 leaves CPU settings untouched at boot. A failed CPU write leaves fans and the
-recorded profile unchanged.
+recorded profile unchanged. If applying the settings succeeds but saving them fails,
+the change stays active. The response reports `persist_error`, and the error remains
+visible in `profile list` and `daemon status` until the next successful apply and save.
+Startup logs also report any failure to save a restored profile.
 
 **Fan presets** are named curve sets, from two places: the root-owned
 `/etc/astracore/astrad.json` and presets saved through astrad (both in
 [service.md](service.md)),
-which replace configuration presets of the same name. A profile whose preset is not defined uses the
-default `fan_curves`, which are empty by default, so fans stay under firmware
-control; `profile list` and the status `fan` object say so explicitly (`firmware:
-true` and a `note`). Switching presets passes a channel that both sets drive
-directly to its new curve; channels the new set leaves out return to firmware. On stop or
-crash, `--release-fans` releases every output astrad took over.
+which replace configuration presets of the same name. A built-in profile with no
+matching preset uses `fan_curves`. By default this list is empty and the `fan` object
+reports `firmware: true`. A custom profile can omit its preset to use these defaults.
+An explicitly named custom preset must exist. Switching presets passes a
+channel that both sets drive directly to its new curve; channels the new set leaves out
+return to firmware. On stop or crash, `--release-fans` releases every output astrad took over.
 
 ```json
 "fan_presets": {
@@ -79,6 +82,12 @@ crash, `--release-fans` releases every output astrad took over.
 | `gpus` | NVIDIA GPUs through NVML: temperature, load, memory-controller load, power and limit, graphics/memory clocks, VRAM, P-state, PCIe link, and per fan `percent`, `target_percent`, `rpm` |
 | `gpu_error`, `scheduler`, `board`, `fan`, `errors` | Why GPU data is missing; sched_ext scheduler; matched board; selected fan curves; failed readings |
 
+When several displays poll at once, astrad shares one raw reading for up to 500 ms.
+Sampling is demand-driven. Changing CPU settings or detected wiring invalidates the
+cached reading. Fan control and thermal protection take fresh measurements independently.
+The first `cpu_usage` sample is `null`, as is a sample spanning a CPU hotplug change
+or a counter reset. A drop in `iowait` counts as zero additional wait time.
+
 A header counts as connected once it has reported a speed; astrad remembers that
 for its lifetime, so a fan that stops at low temperature stays listed. Without the
 daemon, `profile status` samples once over 300 ms and shows only headers that are
@@ -86,7 +95,8 @@ spinning. Power comes from root-only energy counters, averaged over at least one
 second and rounded to 0.1 W, so it is only available through astrad.
 
 GPU readings use NVML (`libnvidia-ml.so.1`), loaded at runtime; without the NVIDIA
-driver `gpus` is empty and `gpu_error` says why. Only query functions are resolved;
+driver `gpus` is empty and `gpu_error` says why. If opening NVML fails, astrad retries
+on demand after 5, 15, 30 and then 60 seconds between attempts. Only query functions are resolved;
 no fan, clock or power control. NVML has no public core-voltage query, so GPU voltage
 is not reported. Fans of a graphics card are never among the motherboard headers.
 

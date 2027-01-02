@@ -4,14 +4,14 @@
 //! probing and no writes.
 use crate::{
     board::{self, BoardProfile, FanKind},
-    fan_curve::{HwmonTemperature, SensorRef, TemperatureSensor},
+    fan_curve::TemperatureSnapshot,
     service::ipc::{
         CpuFrequency, CpuSummary, CpuUsage, FanHeaderReading, LabeledValue, MemoryUsage,
         PwmControl, PwmReading, Telemetry,
     },
 };
 use astracore_backends::{cpu_pstate, fan_hwmon, nvidia_nvml::Nvml};
-use astracore_discovery::{hwmon, sysfs};
+use astracore_discovery::sysfs;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -20,19 +20,24 @@ use std::{
 };
 
 /// Energy counters are sampled no faster than this, and power is rounded to 0.1 W,
-/// so only a coarse average is ever exposed (see the RAPL notes in the README).
+/// so only a coarse average is ever exposed (see the RAPL notes in docs/cpu-profiles.md).
 const MIN_POWER_WINDOW: Duration = Duration::from_secs(1);
+/// Bound the cost of concurrent displays without sampling when nobody is watching.
+const TELEMETRY_WINDOW: Duration = Duration::from_millis(500);
 
 impl From<&io::Result<cpu_pstate::CpuState>> for CpuSummary {
     fn from(state: &io::Result<cpu_pstate::CpuState>) -> Self {
         match state {
-            Ok(state) => Self {
-                supported: state.support().is_ok(),
-                reason: state.support().err(),
-                governor: state.governor().map(str::to_owned),
-                epp: state.epp().map(str::to_owned),
-                boost: state.boost,
-            },
+            Ok(state) => {
+                let reason = state.support().err();
+                Self {
+                    supported: reason.is_none(),
+                    reason,
+                    governor: state.governor().map(str::to_owned),
+                    epp: state.epp().map(str::to_owned),
+                    boost: state.boost,
+                }
+            }
             Err(error) => Self {
                 supported: false,
                 reason: Some(error.to_string()),
@@ -119,53 +124,84 @@ fn power(previous: u64, current: u64, range: u64, elapsed: Duration) -> Option<f
     (seconds > 0.0).then(|| (delta as f64 / 1e6 / seconds * 10.0).round() / 10.0)
 }
 
-/// Busy and total jiffies of one `/proc/stat` CPU line.
-fn cpu_ticks(line: &str) -> Option<(u64, u64)> {
-    let values: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .map(|value| value.parse().ok())
-        .collect::<Option<_>>()?;
-    if values.len() < 4 {
-        return None;
+struct CpuTicks {
+    /// None for the aggregate. IDs can be sparse, and change without a count change.
+    id: Option<u32>,
+    // user nice system idle iowait irq softirq steal. Guest time is already included.
+    fields: [u64; 8],
+}
+
+impl CpuTicks {
+    fn parse(line: &str) -> Option<Self> {
+        let mut values = line.split_ascii_whitespace();
+        let id = match values.next()?.strip_prefix("cpu")? {
+            "" => None,
+            suffix => Some(suffix.parse().ok()?),
+        };
+        let mut fields = [0; 8];
+        for (i, field) in fields.iter_mut().enumerate() {
+            match values.next() {
+                Some(value) => *field = value.parse().ok()?,
+                None if i < 4 => return None,
+                None => break,
+            }
+        }
+        Some(Self { id, fields })
     }
-    // user nice system idle iowait irq softirq steal; guest time is already in user.
-    let total: u64 = values.iter().take(8).sum();
-    let idle = values[3] + values.get(4).copied().unwrap_or(0);
-    Some((total - idle, total))
+
+    fn percent_since(&self, previous: &Self) -> Option<f64> {
+        if self.id != previous.id {
+            return None;
+        }
+        let (mut busy, mut idle) = (0_u128, 0_u128);
+        for (i, (&now, &then)) in self.fields.iter().zip(&previous.fields).enumerate() {
+            match i {
+                3 => idle += u128::from(now.checked_sub(then)?),
+                // Linux may account less iowait in a later snapshot. A negative delta
+                // cannot cancel real elapsed ticks. Other counters regressing means
+                // this sample must become the new baseline.
+                4 => idle += u128::from(now.saturating_sub(then)),
+                _ => busy += u128::from(now.checked_sub(then)?),
+            }
+        }
+        let total = busy + idle;
+        if total == 0 {
+            return Some(0.0);
+        }
+        Some(((busy * 1000 + total / 2) / total) as f64 / 10.0)
+    }
 }
 
 /// Overall and per-CPU ticks from `/proc/stat` text.
-fn parse_stat(text: &str) -> Option<Vec<(u64, u64)>> {
+fn parse_stat(text: &str) -> Option<Vec<CpuTicks>> {
     let mut ticks = Vec::new();
     for line in text.lines().filter(|line| line.starts_with("cpu")) {
-        ticks.push(cpu_ticks(line)?);
+        let row = CpuTicks::parse(line)?;
+        if row.id.is_none() != ticks.is_empty() {
+            return None;
+        }
+        ticks.push(row);
     }
     (!ticks.is_empty()).then_some(ticks)
 }
 
-fn usage(previous: &[(u64, u64)], current: &[(u64, u64)]) -> Option<CpuUsage> {
+fn usage(previous: &[CpuTicks], current: &[CpuTicks]) -> Option<CpuUsage> {
     if previous.len() != current.len() || current.is_empty() {
         return None;
     }
-    let percent = |(busy0, total0): (u64, u64), (busy1, total1): (u64, u64)| {
-        let total = total1.saturating_sub(total0);
-        if total == 0 {
-            return 0.0;
-        }
-        let value = busy1.saturating_sub(busy0) as f64 * 100.0 / total as f64;
-        (value * 10.0).round() / 10.0
-    };
-    let mut all = previous.iter().zip(current).map(|(a, b)| percent(*a, *b));
+    let mut all = current
+        .iter()
+        .zip(previous)
+        .map(|(now, then)| now.percent_since(then));
     Some(CpuUsage {
-        total_percent: all.next()?,
-        cores_percent: all.collect(),
+        total_percent: all.next()??,
+        cores_percent: all.collect::<Option<_>>()?,
     })
 }
 
 /// CPU load from `/proc/stat` deltas.
 pub struct LoadSampler {
-    last: Option<Vec<(u64, u64)>>,
+    last: Option<Vec<CpuTicks>>,
 }
 
 impl LoadSampler {
@@ -177,27 +213,38 @@ impl LoadSampler {
     }
 }
 
+/// Reuse the policy paths read for the CPU summary. Older drivers may expose
+/// frequencies without EPP, in which case the full inspection fails.
+fn cpu_frequency(root: &Path, state: Option<&cpu_pstate::CpuState>) -> Option<CpuFrequency> {
+    if let Some(state) = state {
+        return policy_frequencies(state.policies.iter().map(|p| &p.path));
+    }
+    let entries = fs::read_dir(root.join("cpufreq")).ok()?.flatten();
+    policy_frequencies(
+        entries
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("policy"))
+            .map(|entry| entry.path()),
+    )
+}
+
 /// Average and highest effective frequency over online policies, in MHz.
-fn cpu_frequency(root: &Path) -> Option<CpuFrequency> {
-    let mut khz = Vec::new();
-    for entry in fs::read_dir(root.join("cpufreq")).ok()?.flatten() {
-        let path = entry.path();
-        if !entry.file_name().to_string_lossy().starts_with("policy") {
-            continue;
-        }
+fn policy_frequencies(paths: impl Iterator<Item = impl AsRef<Path>>) -> Option<CpuFrequency> {
+    let (mut total, mut count, mut max) = (0_u128, 0_u128, 0);
+    for path in paths {
+        let path = path.as_ref();
         // cpuinfo_avg_freq is the hardware-measured average; older kernels only have
         // the requested scaling_cur_freq.
         let value = read_u64(&path.join("cpuinfo_avg_freq"))
             .or_else(|_| read_u64(&path.join("scaling_cur_freq")));
         if let Ok(value) = value {
-            khz.push(value);
+            total += u128::from(value);
+            count += 1;
+            max = max.max(value);
         }
     }
-    let max = *khz.iter().max()?;
-    let average = khz.iter().sum::<u64>() / khz.len() as u64;
     Some(CpuFrequency {
-        average_mhz: (average / 1000) as u32,
-        max_mhz: (max / 1000) as u32,
+        average_mhz: (total.checked_div(count)? / 1000).try_into().ok()?,
+        max_mhz: (max / 1000).try_into().ok()?,
     })
 }
 
@@ -208,7 +255,7 @@ fn memory(text: &str) -> Option<MemoryUsage> {
             .find_map(|line| line.strip_prefix(name))
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|value| value.parse::<u64>().ok())
-            .map(|kib| kib * 1024)
+            .and_then(|kib| kib.checked_mul(1024))
     };
     let total = field("MemTotal:")?;
     let available = field("MemAvailable:")?;
@@ -230,27 +277,32 @@ pub fn scheduler(root: &Path) -> Option<String> {
 
 /// CPU die temperature from k10temp.
 pub fn tctl() -> io::Result<f64> {
-    HwmonTemperature::new(SensorRef {
-        chip: "k10temp".into(),
-        label: "Tctl".into(),
-    })
-    .read_celsius()
+    TemperatureSnapshot::capture(&[]).tctl()
 }
 
 /// `Tccd1`, `Tccd2`, ... from k10temp.
-fn ccd_temperatures() -> Vec<LabeledValue> {
-    hwmon::temperatures(sysfs::HWMON, "k10temp", |label| label.starts_with("Tccd"))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(label, milli)| LabeledValue {
-            label,
-            value: milli as f64 / 1000.0,
+fn ccd_temperatures(snapshot: &TemperatureSnapshot) -> Vec<LabeledValue> {
+    let mut values: Vec<_> = snapshot
+        .ccds()
+        .map(|(label, value)| LabeledValue {
+            label: label.to_owned(),
+            value,
         })
-        .collect()
+        .collect();
+    values.sort_by(|a, b| a.label.cmp(&b.label));
+    values
 }
 
-/// The hwmon directory of the chip named `name`, if exactly one exists.
-fn hwmon_dir(name: &str) -> Option<PathBuf> {
+/// Reuse the fan scan for board voltages when the chip exposes both.
+fn hwmon_dir(name: &str, controllers: &[fan_hwmon::FanController]) -> Option<PathBuf> {
+    if fan_hwmon::is_supported_controller(name) {
+        let mut matching = controllers.iter().filter(|c| c.name == name);
+        let controller = matching.next()?;
+        return matching
+            .next()
+            .is_none()
+            .then(|| controller.sysfs_path.clone());
+    }
     let matches: Vec<_> = fs::read_dir(sysfs::HWMON)
         .ok()?
         .flatten()
@@ -261,8 +313,8 @@ fn hwmon_dir(name: &str) -> Option<PathBuf> {
 }
 
 /// Board voltages, named and scaled by the profile.
-fn voltages(profile: &BoardProfile) -> Vec<LabeledValue> {
-    let Some(dir) = hwmon_dir(&profile.controller) else {
+fn voltages(profile: &BoardProfile, controllers: &[fan_hwmon::FanController]) -> Vec<LabeledValue> {
+    let Some(dir) = hwmon_dir(&profile.controller, controllers) else {
         return Vec::new();
     };
     profile
@@ -279,6 +331,18 @@ fn voltages(profile: &BoardProfile) -> Vec<LabeledValue> {
         .collect()
 }
 
+fn is_connected(seen: &mut BTreeSet<u8>, fan: &fan_hwmon::FanSpeed) -> bool {
+    if fan.rpm > 0 {
+        seen.insert(fan.channel);
+        return true;
+    }
+    seen.contains(&fan.channel)
+}
+
+fn controllers() -> io::Result<Vec<fan_hwmon::FanController>> {
+    Ok(fan_hwmon::discover_fan_controllers(Path::new(sysfs::HWMON))?.devices)
+}
+
 /// Combine tachometers and PWM outputs into headers. A header counts as connected once
 /// it has reported a speed; `seen` remembers that across samples, so a fan that stops
 /// at low temperature stays listed.
@@ -286,23 +350,13 @@ fn fan_headers(
     profile: Option<&BoardProfile>,
     wiring: &BTreeMap<u8, u8>,
     seen: &mut BTreeSet<u8>,
-    errors: &mut Vec<String>,
+    controllers: &[fan_hwmon::FanController],
 ) -> (Vec<FanHeaderReading>, Vec<String>) {
-    let report = match fan_hwmon::discover_fan_controllers(Path::new(sysfs::HWMON)) {
-        Ok(report) => report,
-        Err(error) => {
-            errors.push(format!("fans: {error}"));
-            return (Vec::new(), Vec::new());
-        }
-    };
     let (mut connected, mut unused) = (Vec::new(), Vec::new());
-    for controller in &report.devices {
+    for controller in controllers {
         for fan in &controller.fan_speeds {
-            if fan.rpm > 0 {
-                seen.insert(fan.channel);
-            }
             let header = profile.and_then(|p| p.header_for_tach(fan.channel));
-            if !seen.contains(&fan.channel) {
+            if !is_connected(seen, fan) {
                 unused.push(
                     header.map_or_else(|| format!("fan{}", fan.channel), |h| h.header.clone()),
                 );
@@ -344,6 +398,50 @@ fn fan_headers(
     (connected, unused)
 }
 
+/// Keep an open session for the daemon's lifetime. A missing library or driver
+/// gets occasional retries on demand, so it can appear after boot.
+#[derive(Default)]
+enum NvmlSession {
+    #[default]
+    New,
+    Missing {
+        next: Instant,
+        attempt: usize,
+        reason: String,
+    },
+    Ready(Nvml),
+}
+
+impl NvmlSession {
+    fn get(
+        &mut self,
+        now: Instant,
+        open: impl FnOnce() -> io::Result<Nvml>,
+    ) -> Result<&Nvml, &str> {
+        const RETRY_SECS: [u64; 4] = [5, 15, 30, 60];
+        let retry = match self {
+            Self::New => Some(0),
+            Self::Missing { next, attempt, .. } if now >= *next => Some(*attempt),
+            _ => None,
+        };
+        if let Some(attempt) = retry {
+            *self = match open() {
+                Ok(nvml) => Self::Ready(nvml),
+                Err(error) => Self::Missing {
+                    next: now + Duration::from_secs(RETRY_SECS[attempt]),
+                    attempt: (attempt + 1).min(RETRY_SECS.len() - 1),
+                    reason: error.to_string(),
+                },
+            };
+        }
+        match self {
+            Self::Ready(nvml) => Ok(nvml),
+            Self::Missing { reason, .. } => Err(reason),
+            Self::New => Err("NVIDIA NVML is not available"),
+        }
+    }
+}
+
 /// All state carried between telemetry samples. The daemon keeps one for its lifetime;
 /// a one-shot reader gets no power or load until the second sample.
 pub struct Sampler {
@@ -354,7 +452,8 @@ pub struct Sampler {
     /// Fan input -> PWM output, from detection.
     wiring: BTreeMap<u8, u8>,
     profile: Option<BoardProfile>,
-    nvml: Option<Nvml>,
+    nvml: NvmlSession,
+    recent: Option<(Instant, Telemetry)>,
 }
 
 impl Default for Sampler {
@@ -383,7 +482,8 @@ impl Sampler {
             seen: BTreeSet::new(),
             wiring: BTreeMap::new(),
             profile,
-            nvml: None,
+            nvml: NvmlSession::New,
+            recent: None,
         }
     }
 
@@ -393,63 +493,119 @@ impl Sampler {
 
     /// Tell the sampler which PWM output each fan input follows (from detection).
     pub fn set_wiring(&mut self, wiring: BTreeMap<u8, u8>) {
-        self.wiring = wiring;
+        if self.wiring != wiring {
+            self.wiring = wiring;
+            self.invalidate();
+        }
+    }
+
+    /// Incorporate readings already taken by fan setup without another hwmon scan.
+    pub fn connected_tachs(&mut self, controller: &fan_hwmon::FanController) -> Vec<u8> {
+        let prior = self.seen.len();
+        let tachs = controller
+            .fan_speeds
+            .iter()
+            .filter(|fan| is_connected(&mut self.seen, fan))
+            .map(|fan| fan.channel)
+            .collect();
+        if self.seen.len() != prior {
+            self.invalidate();
+        }
+        tachs
     }
 
     /// Connected and unconnected fan headers without taking any other reading.
     pub fn headers(&mut self) -> (Vec<FanHeaderReading>, Vec<String>) {
-        let mut errors = Vec::new();
-        fan_headers(
+        let prior = self.seen.len();
+        let headers = fan_headers(
             self.profile.as_ref(),
             &self.wiring,
             &mut self.seen,
-            &mut errors,
-        )
+            &controllers().unwrap_or_default(),
+        );
+        if self.seen.len() != prior {
+            self.invalidate();
+        }
+        headers
     }
 
     /// Prime the counters so the next [`read`](Self::read) has load and power.
     pub fn prime(&mut self) {
+        self.invalidate();
         self.load.sample();
         self.package.sample();
         self.core.sample();
     }
 
+    /// Force the next display request to refresh, e.g. after a CPU profile change.
+    pub fn invalidate(&mut self) {
+        self.recent = None;
+    }
+
+    /// Share a single raw sample across concurrent display clients for up to
+    /// 500 ms. The control loop must always take fresh sensor readings.
+    pub fn read_cached(&mut self) -> Telemetry {
+        self.read_cached_at(Instant::now(), Self::read)
+    }
+
+    fn read_cached_at(
+        &mut self,
+        now: Instant,
+        sample: impl FnOnce(&mut Self) -> Telemetry,
+    ) -> Telemetry {
+        if let Some((at, reading)) = &self.recent
+            && now.duration_since(*at) < TELEMETRY_WINDOW
+        {
+            return reading.clone();
+        }
+        let reading = sample(self);
+        self.recent = Some((now, reading.clone()));
+        reading
+    }
+
     /// Take every reading. Unavailable sources are left empty and listed in `errors`;
     /// the caller fills in profile and fan-curve fields.
     pub fn read(&mut self) -> Telemetry {
+        self.invalidate();
         let mut errors = Vec::new();
         let cpu_root = Path::new(sysfs::CPU);
         let cpu = cpu_pstate::inspect(cpu_root);
-        let tctl_celsius = tctl()
+        let temperatures = TemperatureSnapshot::capture(&[]);
+        let tctl_celsius = temperatures
+            .tctl()
             .map_err(|error| errors.push(format!("Tctl: {error}")))
             .ok();
+        let controllers = controllers()
+            .map_err(|error| errors.push(format!("fans: {error}")))
+            .unwrap_or_default();
         let (fans, unused_headers) = fan_headers(
             self.profile.as_ref(),
             &self.wiring,
             &mut self.seen,
-            &mut errors,
+            &controllers,
         );
-        if self.nvml.is_none() {
-            self.nvml = Nvml::open().ok();
-        }
-        let (gpus, gpu_error) = match &self.nvml {
-            Some(nvml) => (nvml.read(), None),
-            None => (Vec::new(), Some("NVIDIA NVML is not available".to_owned())),
+        let (gpus, gpu_error) = match self.nvml.get(Instant::now(), Nvml::open) {
+            Ok(nvml) => (nvml.read(), None),
+            Err(reason) => (Vec::new(), Some(reason.to_owned())),
         };
         Telemetry {
             mode: None,
             in_sync: None,
             cpu: CpuSummary::from(&cpu),
             tctl_celsius,
-            ccd_celsius: ccd_temperatures(),
+            ccd_celsius: ccd_temperatures(&temperatures),
             cpu_usage: self.load.sample(),
-            cpu_frequency: cpu_frequency(cpu_root),
+            cpu_frequency: cpu_frequency(cpu_root, cpu.as_ref().ok()),
             package_watts: self.package.sample(),
             core_watts: self.core.sample(),
             memory: fs::read_to_string("/proc/meminfo")
                 .ok()
                 .and_then(|text| memory(&text)),
-            voltages: self.profile.as_ref().map(voltages).unwrap_or_default(),
+            voltages: self
+                .profile
+                .as_ref()
+                .map(|p| voltages(p, &controllers))
+                .unwrap_or_default(),
             scheduler: scheduler(Path::new(sysfs::SCHED_EXT)),
             board: self
                 .profile
@@ -511,6 +667,68 @@ mod tests {
     }
 
     #[test]
+    fn cpu_frequency_reuses_online_policies_and_handles_missing_epp() {
+        let root = std::env::temp_dir().join(format!("astracore-freq-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let policy = root.join("cpufreq/policy0");
+        let other = root.join("cpufreq/policy1");
+        fs::create_dir_all(&policy).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(policy.join("cpuinfo_avg_freq"), "2300000").unwrap();
+        fs::write(policy.join("scaling_cur_freq"), "3800000").unwrap();
+        fs::write(other.join("scaling_cur_freq"), "3100000").unwrap();
+        assert_eq!(
+            cpu_frequency(&root, None),
+            Some(CpuFrequency {
+                average_mhz: 2700,
+                max_mhz: 3100,
+            })
+        );
+        for (field, value) in [
+            ("affected_cpus", "0"),
+            ("scaling_driver", "amd-pstate-epp"),
+            ("scaling_governor", "powersave"),
+            ("scaling_available_governors", "powersave performance"),
+            ("energy_performance_preference", "power"),
+            (
+                "energy_performance_available_preferences",
+                "power performance",
+            ),
+        ] {
+            fs::write(policy.join(field), value).unwrap();
+        }
+        let inspected = cpu_pstate::inspect(&root).unwrap();
+        assert_eq!(
+            cpu_frequency(&root, Some(&inspected)),
+            Some(CpuFrequency {
+                average_mhz: 2300,
+                max_mhz: 2300,
+            })
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn board_voltage_paths_require_a_unique_controller() {
+        let controller = fan_hwmon::FanController {
+            name: "nct6799".into(),
+            sysfs_path: PathBuf::from("/fixture/hwmon0"),
+            fan_speeds: vec![],
+            pwm_channels: vec![],
+        };
+        let one = std::slice::from_ref(&controller);
+        assert_eq!(
+            hwmon_dir("nct6799", one),
+            Some(controller.sysfs_path.clone())
+        );
+        assert_eq!(hwmon_dir("it8720", one), None);
+        assert_eq!(
+            hwmon_dir("nct6799", &[controller.clone(), controller]),
+            None
+        );
+    }
+
+    #[test]
     fn cpu_usage_from_stat_deltas() {
         let before = "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\nintr 1\n";
         let after = "cpu  200 0 150 850 0 0 0 0 0 0\ncpu0 150 0 50 400 0 0 0 0\ncpu1 50 0 100 450 0 0 0 0\n";
@@ -522,6 +740,128 @@ mod tests {
         assert!(
             super::usage(&fewer, &parse_stat(after).unwrap()).is_none(),
             "CPU count changed"
+        );
+    }
+
+    #[test]
+    fn decreasing_iowait_does_not_cancel_elapsed_ticks() {
+        let start = parse_stat("cpu 100 0 0 100 10").unwrap();
+        for (after, expected) in [
+            ("cpu 110 0 0 100 9", 100.0),
+            ("cpu 110 0 0 110 9", 50.0),
+            ("cpu 110 0 0 110 20", 33.3),
+            ("cpu 100 0 0 100 9", 0.0),
+        ] {
+            let end = parse_stat(after).unwrap();
+            assert_eq!(usage(&start, &end).unwrap().total_percent, expected);
+        }
+    }
+
+    #[test]
+    fn changed_cpu_ids_and_counter_resets_require_a_new_baseline() {
+        let first = parse_stat("cpu 10 0 0 0\ncpu0 10 0 0 0").unwrap();
+        let changed = parse_stat("cpu 20 0 0 0\ncpu2 20 0 0 0").unwrap();
+        assert!(usage(&first, &changed).is_none());
+        let reset = parse_stat("cpu 19 0 0 11\ncpu2 19 0 0 11").unwrap();
+        assert!(usage(&changed, &reset).is_none());
+        let later = parse_stat("cpu 20 0 0 12\ncpu2 20 0 0 12").unwrap();
+        let load = usage(&reset, &later).unwrap();
+        assert_eq!(load.total_percent, 50.0);
+        assert_eq!(load.cores_percent, [50.0]);
+        assert!(parse_stat("cpu0 10 0 0 0").is_none());
+    }
+
+    #[test]
+    fn cpu_usage_handles_large_counters_without_double_counting_guest_time() {
+        let start = parse_stat("cpu 0 0 0 0").unwrap();
+        let end = parse_stat(&format!(
+            "cpu {0} {0} {0} {0} {0} {0} {0} {0} {0} {0}",
+            u64::MAX
+        ))
+        .unwrap();
+        assert_eq!(usage(&start, &end).unwrap().total_percent, 75.0);
+    }
+
+    #[test]
+    fn missing_nvml_retries_on_demand_with_bounded_backoff() {
+        let mut session = NvmlSession::default();
+        let mut attempts = 0;
+        let start = Instant::now();
+        for second in 0..=170 {
+            let now = start + Duration::from_secs(second);
+            let reason = session
+                .get(now, || {
+                    attempts += 1;
+                    Err(io::Error::other(format!("unavailable {attempts}")))
+                })
+                .err()
+                .unwrap();
+            let expected = [0, 5, 20, 50, 110, 170]
+                .into_iter()
+                .filter(|t| *t <= second)
+                .count();
+            assert_eq!(attempts, expected);
+            assert_eq!(reason, format!("unavailable {expected}"));
+        }
+    }
+
+    #[test]
+    fn displays_share_raw_readings_until_expiry_or_invalidation() {
+        let mut sampler = Sampler::without_board_profile();
+        let start = Instant::now();
+        let mut count = 0;
+        let mut sample = |_: &mut Sampler| {
+            count += 1;
+            serde_json::from_value(serde_json::json!({
+                "cpu": {"supported": false}, "ccd_celsius": [], "voltages": [],
+                "fans": [], "unused_headers": [], "gpus": [], "errors": [],
+                "tctl_celsius": count,
+            }))
+            .unwrap()
+        };
+        let mut first = sampler.read_cached_at(start, &mut sample);
+        first.mode = Some(crate::cpu_profile::Mode::Silent);
+        assert_eq!(first.tctl_celsius, Some(1.0));
+        sampler.set_wiring(BTreeMap::new());
+        let second = sampler.read_cached_at(start + Duration::from_millis(499), &mut sample);
+        assert_eq!(
+            second.mode, None,
+            "per-client decorations stay out of the cache"
+        );
+        assert_eq!(second.tctl_celsius, Some(1.0));
+        let now = start + TELEMETRY_WINDOW;
+        assert_eq!(
+            sampler.read_cached_at(now, &mut sample).tctl_celsius,
+            Some(2.0)
+        );
+        sampler.set_wiring(BTreeMap::from([(2, 1)]));
+        assert_eq!(
+            sampler.read_cached_at(now, &mut sample).tctl_celsius,
+            Some(3.0)
+        );
+        sampler.invalidate();
+        assert_eq!(
+            sampler.read_cached_at(now, &mut sample).tctl_celsius,
+            Some(4.0)
+        );
+        let mut controller = fan_hwmon::FanController {
+            name: "nct6799".into(),
+            sysfs_path: PathBuf::new(),
+            fan_speeds: vec![fan_hwmon::FanSpeed { channel: 1, rpm: 0 }],
+            pwm_channels: vec![],
+        };
+        assert!(sampler.connected_tachs(&controller).is_empty());
+        controller.fan_speeds[0].rpm = 740;
+        assert_eq!(sampler.connected_tachs(&controller), [1]);
+        assert_eq!(
+            sampler.read_cached_at(now, &mut sample).tctl_celsius,
+            Some(5.0)
+        );
+        controller.fan_speeds[0].rpm = 0;
+        assert_eq!(sampler.connected_tachs(&controller), [1]);
+        assert_eq!(
+            sampler.read_cached_at(now, &mut sample).tctl_celsius,
+            Some(5.0)
         );
     }
 

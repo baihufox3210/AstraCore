@@ -2,8 +2,12 @@
 use astracore_backends::fan_hwmon;
 use astracore_discovery::{hwmon, sysfs};
 pub use astracore_hal::{PwmOutput, TemperatureSensor};
+use astracore_types::{HwmonDevice, SensorValue};
 use serde::{Deserialize, Serialize};
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 /// Lowest manual duty a curve may request; matches the backend's manual range.
 pub const MIN_PERCENT: u8 = 30;
@@ -150,6 +154,8 @@ impl FanCurve {
 pub struct Tick {
     pub celsius: f64,
     pub percent: u8,
+    /// Something else had changed the output, so its duty was set again.
+    pub reasserted: bool,
 }
 
 /// Drives one output from one sensor. On any error the caller must call [`release`].
@@ -184,6 +190,10 @@ impl<S: TemperatureSensor, P: PwmOutput> CurveController<S, P> {
     /// Read the sensor and update the duty when it rises, or falls past the hysteresis.
     pub fn tick(&mut self) -> io::Result<Tick> {
         let celsius = self.sensor.read_celsius()?;
+        self.apply_reading(celsius)
+    }
+
+    fn apply_reading(&mut self, celsius: f64) -> io::Result<Tick> {
         if !celsius.is_finite() || !PLAUSIBLE_CELSIUS.contains(&celsius) {
             return Err(invalid(format!(
                 "{} reported an implausible {celsius} °C",
@@ -203,7 +213,16 @@ impl<S: TemperatureSensor, P: PwmOutput> CurveController<S, P> {
             self.applied = Some((target, celsius));
         }
         let percent = self.applied.map_or(target, |(percent, _)| percent);
-        Ok(Tick { celsius, percent })
+        // An unreadable state is not evidence of a change; the next write tells.
+        let reasserted = !change && !self.output.holds(percent).unwrap_or(true);
+        if reasserted {
+            self.output.set_percent(percent)?;
+        }
+        Ok(Tick {
+            celsius,
+            percent,
+            reasserted,
+        })
     }
 
     pub fn release(&mut self) -> io::Result<()> {
@@ -235,7 +254,7 @@ impl ThermalGuard {
     }
 
     pub fn update(&mut self, celsius: Option<f64>) -> GuardAction {
-        let reading = celsius.filter(|value| value.is_finite());
+        let reading = celsius.filter(|value| PLAUSIBLE_CELSIUS.contains(value));
         if self.held {
             if reading.is_some_and(|value| value <= THERMAL_RESUME_CELSIUS) {
                 self.held = false;
@@ -249,7 +268,79 @@ impl ThermalGuard {
     }
 }
 
-/// Reads one hwmon temperature; the chip/label pair must be unique.
+/// Temperatures for a single control iteration or telemetry sample. Capture a fresh
+/// snapshot each time so a read failure cannot reuse the previous temperature.
+pub struct TemperatureSnapshot {
+    devices: io::Result<Vec<HwmonDevice>>,
+}
+
+impl TemperatureSnapshot {
+    /// Always include the CPU guard's chip, even for curves using other sensors.
+    /// With no curves this captures only the CPU chip for telemetry.
+    pub fn capture(curves: &[FanCurve]) -> Self {
+        Self::capture_at(sysfs::HWMON, curves)
+    }
+
+    /// As [`capture`](Self::capture), using a different hwmon class directory.
+    pub fn capture_at(root: impl AsRef<Path>, curves: &[FanCurve]) -> Self {
+        Self::read(root.as_ref(), |chip| {
+            chip == "k10temp" || curves.iter().any(|curve| curve.sensor.chip == chip)
+        })
+    }
+
+    fn read(root: &Path, include_chip: impl Fn(&str) -> bool) -> Self {
+        Self {
+            devices: hwmon::temperatures(root, include_chip).map(|report| report.devices),
+        }
+    }
+
+    fn readings<'a>(&'a self, chip: &'a str) -> impl Iterator<Item = (&'a str, f64)> {
+        self.devices
+            .iter()
+            .flatten()
+            .filter(move |device| device.name == chip)
+            .flat_map(|device| &device.sensors)
+            .filter_map(|sensor| match sensor.value {
+                SensorValue::Temperature { milli_celsius } => {
+                    Some((sensor.label.as_str(), milli_celsius as f64 / 1000.0))
+                }
+                SensorValue::FanSpeedRpm { .. } => None,
+            })
+    }
+
+    fn celsius(&self, chip: &str, label: &str) -> io::Result<f64> {
+        if let Err(error) = &self.devices {
+            return Err(io::Error::new(error.kind(), error.to_string()));
+        }
+        let mut readings = self.readings(chip).filter(|(name, _)| *name == label);
+        match (readings.next(), readings.next()) {
+            (Some((_, value)), None) => Ok(value),
+            (None, _) => Err(invalid(format!("temperature {chip}/{label} not found"))),
+            _ => Err(invalid(format!("temperature {chip}/{label} is ambiguous"))),
+        }
+    }
+
+    /// The unique CPU control temperature in degrees Celsius.
+    pub fn tctl(&self) -> io::Result<f64> {
+        self.celsius("k10temp", "Tctl")
+    }
+
+    /// Available CPU chiplet labels and temperatures in degrees Celsius.
+    pub fn ccds(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.readings("k10temp")
+            .filter(|(label, _)| label.starts_with("Tccd"))
+    }
+}
+
+impl<P: PwmOutput> CurveController<HwmonTemperature, P> {
+    /// As [`tick`](Self::tick), using the same reading as the guard and other channels.
+    pub fn tick_with_snapshot(&mut self, snapshot: &TemperatureSnapshot) -> io::Result<Tick> {
+        let sensor = &self.sensor.sensor;
+        self.apply_reading(snapshot.celsius(&sensor.chip, &sensor.label)?)
+    }
+}
+
+/// Reads one temperature through hwmon discovery; the chip/label pair must be unique.
 pub struct HwmonTemperature {
     sensor: SensorRef,
     root: PathBuf,
@@ -275,20 +366,8 @@ impl TemperatureSensor for HwmonTemperature {
     }
 
     fn read_celsius(&mut self) -> io::Result<f64> {
-        let readings = hwmon::temperatures(&self.root, &self.sensor.chip, |label| {
-            label == self.sensor.label
-        })?;
-        match readings.as_slice() {
-            [(_, milli)] => Ok(*milli as f64 / 1000.0),
-            [] => Err(invalid(format!(
-                "temperature {} not found",
-                self.describe()
-            ))),
-            _ => Err(invalid(format!(
-                "temperature {} is ambiguous",
-                self.describe()
-            ))),
-        }
+        TemperatureSnapshot::read(&self.root, |chip| chip == self.sensor.chip)
+            .celsius(&self.sensor.chip, &self.sensor.label)
     }
 }
 
@@ -337,6 +416,10 @@ impl PwmOutput for HwmonPwm {
 
     fn set_percent(&mut self, percent: u8) -> io::Result<()> {
         fan_hwmon::set_manual(&self.root, self.channel, percent)
+    }
+
+    fn holds(&mut self, percent: u8) -> io::Result<bool> {
+        fan_hwmon::is_manual_at(&self.root, self.channel, percent)
     }
 
     fn release(&mut self) -> io::Result<()> {
@@ -428,7 +511,13 @@ mod tests {
             "unreadable sensor is hot"
         );
         assert_eq!(guard.update(Some(f64::NAN)), GuardAction::None);
+        assert_eq!(
+            guard.update(Some(-273.0)),
+            GuardAction::None,
+            "an implausible low reading cannot clear the hold"
+        );
         assert_eq!(guard.update(Some(70.0)), GuardAction::Resume);
+        assert_eq!(guard.update(Some(-273.0)), GuardAction::Release);
     }
 
     #[test]
@@ -598,6 +687,86 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_single_snapshot_supplies_guard_curves_and_chiplets_until_the_next_tick() {
+        let sysfs = Sysfs::new("shared");
+        let cpu = sysfs.0.join("hwmon1");
+        std::fs::write(cpu.join("temp2_label"), "Tccd1").unwrap();
+        std::fs::write(cpu.join("temp2_input"), "48750").unwrap();
+        let make_controller = || {
+            CurveController::new(
+                curve(),
+                HwmonTemperature::at(&sysfs.0, curve().sensor),
+                FakePwm::default(),
+            )
+            .unwrap()
+        };
+        let (mut first, mut second) = (make_controller(), make_controller());
+        let snapshot = TemperatureSnapshot::capture_at(&sysfs.0, &[curve()]);
+        assert_eq!(snapshot.tctl().unwrap(), 50.0);
+        assert_eq!(snapshot.ccds().collect::<Vec<_>>(), [("Tccd1", 48.75)]);
+        assert_eq!(first.tick_with_snapshot(&snapshot).unwrap().percent, 40);
+        sysfs.set_cpu(70_000);
+        assert_eq!(second.tick_with_snapshot(&snapshot).unwrap().percent, 40);
+
+        let next = TemperatureSnapshot::capture_at(&sysfs.0, &[curve()]);
+        assert_eq!(next.tctl().unwrap(), 70.0);
+        assert_eq!(second.tick_with_snapshot(&next).unwrap().percent, 75);
+        std::fs::remove_file(cpu.join("temp1_input")).unwrap();
+        let missing = TemperatureSnapshot::capture_at(&sysfs.0, &[curve()]);
+        assert!(missing.tctl().is_err());
+        assert!(first.tick_with_snapshot(&missing).is_err());
+        assert!(second.tick_with_snapshot(&missing).is_err());
+    }
+
+    #[test]
+    fn snapshot_includes_other_curve_chips_and_keeps_the_cpu_guard_independent() {
+        let sysfs = Sysfs::new("other");
+        let other = sysfs.0.join("hwmon2");
+        std::fs::write(other.join("temp1_input"), "60000").unwrap();
+        let mut fan = curve();
+        fan.sensor = SensorRef {
+            chip: "nct6799".into(),
+            label: "temp1".into(),
+        };
+        let sensor = HwmonTemperature::at(&sysfs.0, fan.sensor.clone());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut controller =
+            CurveController::new(fan.clone(), sensor, FakePwm(log.clone())).unwrap();
+        let snapshot = TemperatureSnapshot::capture_at(&sysfs.0, &[fan]);
+        assert_eq!(snapshot.tctl().unwrap(), 50.0);
+        assert_eq!(
+            controller.tick_with_snapshot(&snapshot).unwrap().percent,
+            50
+        );
+        std::fs::write(other.join("temp1_input"), "-273000").unwrap();
+        let invalid =
+            TemperatureSnapshot::capture_at(&sysfs.0, std::slice::from_ref(controller.curve()));
+        assert!(controller.tick_with_snapshot(&invalid).is_err());
+        assert_eq!(*log.borrow(), ["set 50"]);
+    }
+
+    #[test]
+    fn snapshot_never_chooses_between_duplicate_sensors_or_reuses_a_failed_scan() {
+        let sysfs = Sysfs::new("duplicates");
+        let other = sysfs.0.join("hwmon2");
+        std::fs::write(other.join("name"), "k10temp").unwrap();
+        std::fs::write(other.join("temp1_label"), "Tctl").unwrap();
+        std::fs::write(other.join("temp1_input"), "65000").unwrap();
+        let duplicate = TemperatureSnapshot::capture_at(&sysfs.0, &[]);
+        assert!(
+            duplicate
+                .tctl()
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+
+        let failed = TemperatureSnapshot::capture_at(sysfs.0.join("missing"), &[]);
+        assert_eq!(failed.tctl().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(failed.ccds().count(), 0);
     }
 
     #[test]

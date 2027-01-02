@@ -34,7 +34,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Inspect or control nct6799 fan PWM channels
+    /// Inspect or control the fan PWM channels of the Super I/O chip
     Fans {
         #[command(subcommand)]
         action: FanAction,
@@ -123,7 +123,7 @@ pub enum FanAction {
         #[arg(long)]
         execute: bool,
     },
-    /// Preview or restore one PWM channel to firmware Smart Fan IV mode
+    /// Preview or restore one PWM channel to the firmware's automatic mode
     Auto {
         channel: u8,
         #[arg(long)]
@@ -158,8 +158,7 @@ pub enum FanAction {
         #[arg(value_enum)]
         role: RoleArg,
     },
-    /// Reset to the system defaults: delete every saved preset and return the fans to
-    /// firmware control
+    /// Remove saved presets and restore configured fan defaults (firmware if no curves apply)
     Reset {
         #[arg(long, default_value = astracore_core::service::DEFAULT_SOCKET)]
         socket: PathBuf,
@@ -168,6 +167,8 @@ pub enum FanAction {
         /// Also forget the detection result and the confirmed roles
         #[arg(long)]
         everything: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Save or delete a fan preset through astrad; no sudo, and a saved preset that the
     /// active profile uses drives the fans at once

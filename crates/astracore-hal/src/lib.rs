@@ -17,6 +17,11 @@ pub trait PwmOutput {
     fn describe(&self) -> String;
     /// Set a manual duty in percent. Implementations enforce their own safe range.
     fn set_percent(&mut self, percent: u8) -> io::Result<()>;
+    /// Whether the output is still under manual control at `percent`. Another program, or
+    /// the firmware after a suspend, may have changed it.
+    fn holds(&mut self, _percent: u8) -> io::Result<bool> {
+        Ok(true)
+    }
     /// Return control to the firmware's automatic mode.
     fn release(&mut self) -> io::Result<()>;
 }

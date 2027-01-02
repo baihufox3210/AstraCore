@@ -1,11 +1,10 @@
 //! CPU profiles: apply, record, restore at boot, and live telemetry.
 use crate::{
     daemon::{Daemon, lock},
-    fan_presets::exclude_pumps,
     signals,
 };
 use astracore_core::{
-    cpu_profile::{self, Custom, Mode, Profile, Settings, cpu_pstate},
+    cpu_profile::{self, Custom, FanPresets, Mode, Profile, Settings, cpu_pstate},
     service::{
         ProfileState,
         ipc::{CpuSummary, FanState, ProfileReport, ProfileResult, PwmControl, Telemetry},
@@ -48,11 +47,28 @@ fn apply_cpu(settings: &Settings) -> io::Result<()> {
     cpu_pstate::apply(Path::new(sysfs::CPU), settings).map(|_| ())
 }
 
+/// The sync indicator compares CPU settings alone. It can still detect an external
+/// change when the fan preset is unavailable or detection is in progress.
+fn in_sync(recorded: Option<&ProfileState>, cpu: &CpuSummary) -> Option<bool> {
+    let recorded = recorded?;
+    let settings = cpu_profile::cpu_settings(recorded.mode, recorded.custom.as_ref()).ok()?;
+    Some(cpu.matches_settings(&settings))
+}
+
 impl Daemon {
     pub(crate) fn resolve(&self, mode: Mode, custom: Option<&Custom>) -> io::Result<Profile> {
-        let mut profile =
-            cpu_profile::resolve(mode, custom, &self.presets(), &self.config.fan_curves)?;
-        exclude_pumps(&self.pump_pwms(), &mut profile.fan);
+        self.resolve_with(mode, custom, &self.presets(), &self.pump_pwms())
+    }
+
+    fn resolve_with(
+        &self,
+        mode: Mode,
+        custom: Option<&Custom>,
+        presets: &FanPresets,
+        pumps: &[u8],
+    ) -> io::Result<Profile> {
+        let mut profile = cpu_profile::resolve(mode, custom, presets, &self.config.fan_curves)?;
+        Self::exclude_pump_channels(&mut profile.fan, pumps);
         Ok(profile)
     }
 
@@ -60,30 +76,22 @@ impl Daemon {
         lock(&self.state).profile.clone()
     }
 
-    fn in_sync(&self, cpu: &CpuSummary) -> Option<bool> {
-        let recorded = self.recorded_profile()?;
-        let settings = cpu_profile::cpu_settings(recorded.mode, recorded.custom.as_ref()).ok()?;
-        Some(cpu.matches(&settings))
-    }
-
     pub fn profiles(&self) -> ProfileReport {
         let recorded = self.recorded_profile();
         let custom = recorded.as_ref().and_then(|p| p.custom.clone());
-        // Once for all modes: this reads the fan chip.
-        let (presets, pumps) = (self.presets(), self.pump_pwms());
-        let curves = &self.config.fan_curves;
+        let presets = self.presets();
+        let pumps = self.pump_pwms();
         let profiles = Mode::ALL
             .into_iter()
-            .filter_map(|mode| cpu_profile::resolve(mode, custom.as_ref(), &presets, curves).ok())
-            .map(|mut profile| {
-                exclude_pumps(&pumps, &mut profile.fan);
-                profile
+            .filter_map(|mode| {
+                self.resolve_with(mode, custom.as_ref(), &presets, &pumps)
+                    .ok()
             })
             .collect();
         let cpu = CpuSummary::from(&cpu_pstate::inspect(Path::new(sysfs::CPU)));
         ProfileReport {
-            active: recorded.map(|p| p.mode),
-            in_sync: self.in_sync(&cpu),
+            active: recorded.as_ref().map(|p| p.mode),
+            in_sync: in_sync(recorded.as_ref(), &cpu),
             custom,
             profiles,
             fan_presets: presets.into_keys().collect(),
@@ -99,7 +107,10 @@ impl Daemon {
         profile: &Profile,
         custom: Option<Custom>,
     ) -> io::Result<ProfileResult> {
-        let applied = match cpu_pstate::apply(Path::new(sysfs::CPU), &profile.cpu) {
+        let result = cpu_pstate::apply(Path::new(sysfs::CPU), &profile.cpu);
+        // A failed write may also have changed the observed state during rollback.
+        lock(&self.sampler).invalidate();
+        let applied = match result {
             Ok(state) => state,
             Err(error) => {
                 let message = format!("{}: {error}", profile.mode);
@@ -107,29 +118,29 @@ impl Daemon {
                 return Err(io::Error::new(error.kind(), message));
             }
         };
-        *lock(&self.profile_error) = None;
-        {
-            let mut plan = lock(&self.fan_plan);
-            if plan.1 != profile.fan {
-                *plan = (plan.0 + 1, profile.fan.clone());
-            }
-        }
-        let persist_error = {
-            let mut state = lock(&self.state);
-            let custom = custom.or_else(|| state.profile.as_ref().and_then(|p| p.custom.clone()));
-            state.profile = Some(ProfileState {
-                mode: profile.mode,
-                custom,
-            });
-            state.save(&self.config.state_file).err()
-        }
-        .map(|error| error.to_string());
+        self.select_fan_plan(profile.fan.clone());
+        let persist_error = self.record_profile(profile.mode, custom);
         Ok(ProfileResult {
             executed: true,
             profile: profile.clone(),
             cpu: Some(CpuSummary::from(&Ok(applied))),
             persist_error,
         })
+    }
+
+    /// The hardware settings are already active. Keep them visible in memory and
+    /// report a failed save both in the response and in subsequent status calls.
+    fn record_profile(&self, mode: Mode, custom: Option<Custom>) -> Option<String> {
+        let persist_error = {
+            let mut state = lock(&self.state);
+            let custom = custom.or_else(|| state.profile.as_ref().and_then(|p| p.custom.clone()));
+            state.profile = Some(ProfileState { mode, custom });
+            self.save(&state)
+        };
+        *lock(&self.profile_error) = persist_error
+            .as_ref()
+            .map(|error| format!("{mode} applied but could not be saved: {error}"));
+        persist_error
     }
 
     /// Preview, or with `execute` apply and record, a CPU profile.
@@ -203,7 +214,9 @@ impl Daemon {
         let mode = boot.recorded.mode;
         let custom = boot.recorded.custom.as_ref();
         if matches!(boot.cpu, CpuRestore::Pending | CpuRestore::Failed(_)) {
-            boot.cpu = match cpu_profile::cpu_settings(mode, custom).and_then(|cpu| apply(&cpu)) {
+            let result = cpu_profile::cpu_settings(mode, custom).and_then(|cpu| apply(&cpu));
+            lock(&self.sampler).invalidate();
+            boot.cpu = match result {
                 Ok(()) => {
                     eprintln!("profile: {mode} CPU settings restored");
                     CpuRestore::Done
@@ -282,12 +295,12 @@ impl Daemon {
             .flat_map(|map| &map.channels)
             .flat_map(|channel| channel.tachs.iter().map(|t| (t.tach, channel.pwm)))
             .collect();
-        let (mut telemetry, profile) = {
+        let (mut telemetry, roles) = {
             let mut sampler = lock(&self.sampler);
             sampler.set_wiring(wiring);
-            (sampler.read(), sampler.profile().cloned())
+            let roles = astracore_core::fan_map::effective_roles(sampler.profile(), &confirmed);
+            (sampler.read_cached(), roles)
         };
-        let roles = astracore_core::fan_map::effective_roles(profile.as_ref(), &confirmed);
         let names: Vec<(u8, String)> = telemetry
             .fans
             .iter()
@@ -326,8 +339,9 @@ impl Daemon {
                     .map(|(_, name)| name.clone());
             }
         }
-        telemetry.mode = self.recorded_profile().map(|p| p.mode);
-        telemetry.in_sync = self.in_sync(&telemetry.cpu);
+        let recorded = self.recorded_profile();
+        telemetry.mode = recorded.as_ref().map(|p| p.mode);
+        telemetry.in_sync = in_sync(recorded.as_ref(), &telemetry.cpu);
         telemetry.fan = Some(lock(&self.fan_plan).1.clone());
         let fans = lock(&self.fans);
         for pwm in telemetry
@@ -350,7 +364,13 @@ impl Daemon {
 mod tests {
     use super::*;
     use crate::daemon::tests::daemon;
-    use astracore_core::{cpu_profile::Epp, fan_curve::FanCurve};
+    use astracore_core::{
+        cpu_profile::Epp,
+        fan_curve::FanCurve,
+        service::{ServiceConfig, State},
+        telemetry::Sampler,
+    };
+    use std::fs;
 
     fn curves(channel: u8) -> Vec<FanCurve> {
         serde_json::from_value(serde_json::json!([{
@@ -425,5 +445,54 @@ mod tests {
             custom: None,
         });
         assert!(daemon.restore_step(&mut boot, |_| panic!("superseded")));
+    }
+
+    #[test]
+    fn sync_compares_cpu_settings_even_when_fan_preset_is_missing() {
+        let cpu = CpuSummary {
+            supported: true,
+            reason: None,
+            governor: Some("powersave".into()),
+            epp: Some("balance_performance".into()),
+            boost: Some(true),
+        };
+        let mut recorded = ProfileState {
+            mode: Mode::Custom,
+            custom: Some(Custom {
+                fan_preset: Some("missing".into()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(in_sync(None, &cpu), None);
+        assert_eq!(in_sync(Some(&recorded), &cpu), Some(true));
+        recorded.mode = Mode::Silent;
+        assert_eq!(in_sync(Some(&recorded), &cpu), Some(false));
+        recorded.mode = Mode::Custom;
+        recorded.custom = None;
+        assert_eq!(in_sync(Some(&recorded), &cpu), None);
+    }
+
+    #[test]
+    fn failed_profile_save_stays_visible_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state.json");
+        let config = ServiceConfig {
+            state_file: file.clone(),
+            client_group: None,
+            ..Default::default()
+        };
+        let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+        fs::create_dir(&file).unwrap();
+        let error = daemon.record_profile(Mode::Balanced, None).unwrap();
+        let status = daemon.status();
+        assert_eq!(status.profile, Some(Mode::Balanced));
+        assert!(status.profile_error.unwrap().contains(&error));
+        fs::remove_dir(&file).unwrap();
+        assert_eq!(daemon.record_profile(Mode::Balanced, None), None);
+        assert!(daemon.status().profile_error.is_none());
+        assert_eq!(
+            State::load(&file).unwrap().profile,
+            daemon.recorded_profile()
+        );
     }
 }

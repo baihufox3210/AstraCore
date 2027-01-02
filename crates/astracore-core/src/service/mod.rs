@@ -10,7 +10,35 @@ mod state;
 pub use config::ServiceConfig;
 pub use state::{LightingMode, LightingSource, LightingState, ProfileState, State};
 
-use std::{fs, io, path::Path};
+use crate::persist;
+use std::{io, path::Path};
+
+#[allow(unsafe_code)]
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Service files used with root privileges must be controlled by root.
+/// Keep unprivileged diagnostic runs able to read system configuration.
+fn read_service_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if effective_uid() == 0 && (meta.uid() != 0 || meta.mode() & 0o022 != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be owned by root and not writable by group or others",
+                path.display()
+            ),
+        ));
+    }
+    persist::read_file(&file, limit)
+}
 
 pub const DEFAULT_CONFIG: &str = "/etc/astracore/astrad.json";
 pub const DEFAULT_SOCKET: &str = "/run/astracore/astrad.sock";
@@ -24,11 +52,12 @@ pub fn carry_over(legacy: &Path, current: &Path) -> io::Result<bool> {
     if current.exists() || !legacy.exists() {
         return Ok(false);
     }
-    if let Some(directory) = current.parent() {
-        fs::create_dir_all(directory)?;
+    let bytes = read_service_file(legacy, persist::STATE_LIMIT)?;
+    match persist::write_bytes(current, &bytes, false) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
     }
-    fs::copy(legacy, current)?;
-    Ok(true)
 }
 
 /// Whether `old` is the lighting configuration `new` was moved from when the project was
@@ -48,6 +77,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use crate::lighting::Effect;
+    use std::fs;
 
     #[test]
     fn the_rename_carries_state_and_lighting_over() {

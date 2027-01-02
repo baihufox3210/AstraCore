@@ -166,6 +166,26 @@ pub fn current_enable(root: &Path, channel: u8) -> io::Result<u8> {
     selected_channel(root, channel).map(|(_, _, pwm)| pwm.enable)
 }
 
+/// Whether `channel` is under manual control at `percent`. Reads only the two attributes, so
+/// it is cheap enough for every interval of a control loop.
+pub fn is_manual_at(root: &Path, channel: u8, percent: u8) -> io::Result<bool> {
+    let raw = manual_duty(percent)?;
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        let duty = path.join(format!("pwm{channel}"));
+        let supported = fs::read_to_string(path.join("name"))
+            .is_ok_and(|name| is_supported_controller(name.trim()));
+        if supported && duty.exists() {
+            let enable: u8 = read_number(&path.join(format!("pwm{channel}_enable")))?;
+            return Ok(enable == 1 && read_number::<u8>(&duty)? == raw);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "PWM channel not available",
+    ))
+}
+
 /// The supported controller's name, or an error unless exactly one exists.
 pub fn controller_name(root: &Path) -> io::Result<String> {
     let report = discover_fan_controllers(root)?;

@@ -120,9 +120,8 @@ pub enum Request {
         pwm: u8,
         role: Option<FanRole>,
     },
-    /// Preview, or with `execute` perform, a reset to the system defaults: every saved
-    /// preset is deleted and the fans go back to firmware control. With `everything` the
-    /// detection result and the confirmed roles are forgotten too.
+    /// Delete saved presets and return to configured fan defaults, or preview the reset.
+    /// With `everything`, forget detection results and confirmed roles too.
     ResetFans {
         execute: bool,
         everything: bool,
@@ -151,17 +150,19 @@ impl Request {
             Self::SetProfile { execute: true, .. } => Operation::SetProfile,
             Self::Telemetry => Operation::ReadTelemetry,
             Self::GetFans => Operation::ReadStatus,
-            Self::SetFanPreset { execute, .. }
-            | Self::DeleteFanPreset { execute, .. }
-            | Self::DetectFans { execute }
-            | Self::ResetFans { execute, .. } => {
+            Self::SetFanPreset { execute, .. } | Self::DeleteFanPreset { execute, .. } => {
                 if *execute {
                     Operation::SetFanPreset
                 } else {
                     Operation::PreviewFanPreset
                 }
             }
-            Self::SetFanRole { .. } => Operation::SetFanPreset,
+            Self::DetectFans { execute: false } | Self::ResetFans { execute: false, .. } => {
+                Operation::PreviewFanPreset
+            }
+            Self::DetectFans { execute: true } => Operation::DetectFans,
+            Self::ResetFans { execute: true, .. } => Operation::ResetFans,
+            Self::SetFanRole { .. } => Operation::SetFanRole,
         }
     }
 }
@@ -203,10 +204,39 @@ fn read_line(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-fn write_line(mut writer: impl Write, value: &impl Serialize) -> io::Result<()> {
-    let mut message = serde_json::to_vec(value).map_err(io::Error::other)?;
-    message.push(b'\n');
-    writer.write_all(&message)?;
+/// Assemble a complete frame before writing any bytes to the socket. Leave room
+/// for the newline, which the receiving side includes in its byte limit.
+fn encode_line(value: &impl Serialize, limit: u64) -> io::Result<Vec<u8>> {
+    struct Frame {
+        bytes: Vec<u8>,
+        limit: u64,
+    }
+    impl Write for Frame {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.bytes.len().saturating_add(buf.len()) as u64 >= self.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "message exceeds size limit",
+                ));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut frame = Frame {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut frame, value)?;
+    frame.bytes.push(b'\n');
+    Ok(frame.bytes)
+}
+
+fn write_request(mut writer: impl Write, request: &Request) -> io::Result<()> {
+    writer.write_all(&encode_line(request, MAX_REQUEST_BYTES)?)?;
     writer.flush()
 }
 
@@ -217,8 +247,19 @@ pub fn read_request(reader: impl Read) -> io::Result<Request> {
 }
 
 /// Server side: write one response.
-pub fn write_response(writer: impl Write, response: &Response) -> io::Result<()> {
-    write_line(writer, response)
+pub fn write_response(mut writer: impl Write, response: &Response) -> io::Result<()> {
+    let frame = match encode_line(response, MAX_RESPONSE_BYTES) {
+        Ok(frame) => frame,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => encode_line(
+            &Response::Error {
+                message: "response exceeds size limit, check status before retrying".into(),
+            },
+            MAX_RESPONSE_BYTES,
+        )?,
+        Err(err) => return Err(err),
+    };
+    writer.write_all(&frame)?;
+    writer.flush()
 }
 
 /// Whether a daemon socket exists at `socket` (without connecting).
@@ -237,7 +278,7 @@ pub fn call<T: DeserializeOwned>(socket: &Path, request: &Request) -> io::Result
     })?;
     stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-    write_line(&mut stream, request)?;
+    write_request(&mut stream, request)?;
     let response: Response = serde_json::from_slice(&read_line(&stream, MAX_RESPONSE_BYTES)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     match response {
@@ -252,6 +293,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn limits_include_newline_and_never_send_partial_frames() {
+        let frame = encode_line(&Request::Status, MAX_REQUEST_BYTES).unwrap();
+        assert_eq!(
+            encode_line(&Request::Status, frame.len() as u64).unwrap(),
+            frame
+        );
+        assert!(encode_line(&Request::Status, frame.len() as u64 - 1).is_err());
+        let mut wire = Vec::new();
+        let request = Request::DeleteFanPreset {
+            name: "x".repeat(MAX_REQUEST_BYTES as usize),
+            execute: false,
+        };
+        assert!(write_request(&mut wire, &request).is_err());
+        assert!(wire.is_empty());
+        write_response(
+            &mut wire,
+            &Response::Ok {
+                data: "x".repeat(MAX_RESPONSE_BYTES as usize).into(),
+            },
+        )
+        .unwrap();
+        let response: Response = serde_json::from_slice(&wire).unwrap();
+        assert!(matches!(response, Response::Error { message } if message.contains("size limit")));
+        assert_eq!(wire.last(), Some(&b'\n'));
+    }
+
+    #[test]
+    fn fan_setup_permissions_are_distinct_from_saving_presets() {
+        use astracore_policy::WritePermission;
+        for execute in [true, false] {
+            let expected = execute.then_some(WritePermission::FanSetup);
+            assert_eq!(
+                Request::DetectFans { execute }
+                    .operation()
+                    .write_permission(),
+                expected
+            );
+            assert_eq!(
+                Request::ResetFans {
+                    execute,
+                    everything: true
+                }
+                .operation()
+                .write_permission(),
+                expected
+            );
+            assert_eq!(
+                Request::DeleteFanPreset {
+                    name: "custom".into(),
+                    execute
+                }
+                .operation()
+                .write_permission(),
+                execute.then_some(WritePermission::FanPresets)
+            );
+        }
+        assert_eq!(
+            Request::SetFanRole { pwm: 2, role: None }.operation(),
+            Operation::SetFanRole
+        );
+    }
+
+    #[test]
     fn request_wire_format_and_operations() {
         let request = Request::SetLighting {
             lighting_config: "/home/u/.config/astracore/lighting.json".into(),
@@ -263,7 +367,7 @@ mod tests {
             execute: false,
         };
         let mut wire = Vec::new();
-        write_line(&mut wire, &request).unwrap();
+        write_request(&mut wire, &request).unwrap();
         assert!(wire.starts_with(br#"{"method":"set_lighting","lighting_config":"#));
         assert_eq!(read_request(wire.as_slice()).unwrap(), request);
         assert_eq!(request.operation(), Operation::PreviewLighting);
@@ -412,7 +516,7 @@ mod properties {
                 execute,
             };
             let mut wire = Vec::new();
-            write_line(&mut wire, &request).unwrap();
+            write_request(&mut wire, &request).unwrap();
             prop_assert_eq!(read_request(wire.as_slice()).unwrap(), request);
         }
     }

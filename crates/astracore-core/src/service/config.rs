@@ -4,9 +4,10 @@ use crate::{
     cpu_profile::{self, FanPresets},
     fan_curve::FanCurve,
 };
+use astracore_policy::WritePermission;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -27,18 +28,23 @@ pub(super) fn schema_v1() -> u32 {
 }
 
 /// Optional root-owned daemon configuration; a missing file means all defaults.
-/// Fan curves are only accepted from this file, never over the socket.
+/// Administrator curves are separate from presets saved through the socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     #[serde(default = "schema_v1")]
     pub schema_version: u32,
-    /// Group whose members may control lighting. Ignored if the group does not exist.
+    /// Group whose members may use the service. Ignored if the group does not exist.
     #[serde(default = "default_group")]
     pub client_group: Option<String>,
-    /// Let users with an active local login session control lighting (like udev uaccess).
+    /// Let users with an active local login session use the service (like udev uaccess).
     #[serde(default = "default_true")]
     pub allow_active_sessions: bool,
+    /// Write operations granted to group members and local sessions respectively.
+    #[serde(default = "WritePermission::all")]
+    pub group_writes: Vec<WritePermission>,
+    #[serde(default = "WritePermission::all")]
+    pub session_writes: Vec<WritePermission>,
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
     #[serde(default = "default_state")]
@@ -52,7 +58,7 @@ pub struct ServiceConfig {
     pub fan_curves: Vec<FanCurve>,
     /// Named curve sets that CPU profiles may select: `silent` and `performance` are
     /// used by the built-in profiles, any other name only by `custom`. Clients can only
-    /// choose a name; curves are defined here only.
+    /// choose a name when setting a profile.
     #[serde(default)]
     pub fan_presets: FanPresets,
     #[serde(default = "default_interval")]
@@ -69,6 +75,8 @@ impl Default for ServiceConfig {
             schema_version: 1,
             client_group: default_group(),
             allow_active_sessions: true,
+            group_writes: WritePermission::all(),
+            session_writes: WritePermission::all(),
             socket: default_socket(),
             state_file: default_state(),
             restore_lighting: true,
@@ -82,7 +90,7 @@ impl Default for ServiceConfig {
 impl ServiceConfig {
     /// Load and validate; a missing file yields the defaults.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(path) {
+        let bytes = match super::read_service_file(path, crate::persist::CONFIG_LIMIT) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
@@ -97,7 +105,8 @@ impl ServiceConfig {
     /// handing fans back: the whole of it when it merely fails validation, its state file
     /// when it has unknown or wrong fields, and the defaults when it is not JSON.
     pub fn salvage(path: &Path) -> Self {
-        let bytes = fs::read(path).unwrap_or_default();
+        let bytes =
+            super::read_service_file(path, crate::persist::CONFIG_LIMIT).unwrap_or_default();
         let mut config: Self = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
             let state_file = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -187,6 +196,7 @@ fn validate_curves(what: &str, curves: &[FanCurve]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn config_defaults_and_validation() {
@@ -201,6 +211,19 @@ mod tests {
         let parsed: ServiceConfig =
             serde_json::from_value(serde_json::json!({"allow_active_sessions": false})).unwrap();
         assert!(!parsed.allow_active_sessions && parsed.schema_version == 1);
+
+        assert_eq!(parsed.session_writes, WritePermission::all());
+        assert_eq!(parsed.group_writes, WritePermission::all());
+        let restricted: ServiceConfig = serde_json::from_str(
+            r#"{"session_writes":[],"group_writes":["fan_setup","fan_presets"]}"#,
+        )
+        .unwrap();
+        assert!(restricted.session_writes.is_empty());
+        assert_eq!(
+            restricted.group_writes,
+            [WritePermission::FanSetup, WritePermission::FanPresets]
+        );
+        assert!(serde_json::from_str::<ServiceConfig>(r#"{"session_writes":["typo"]}"#).is_err());
 
         let mut relative = config.clone();
         relative.state_file = "state.json".into();
