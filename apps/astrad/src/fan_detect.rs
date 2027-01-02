@@ -23,11 +23,15 @@ use std::{
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// How long detection waits for the fan loop to hand its curves back before it starts.
-const PAUSE_WAIT: Duration = Duration::from_secs(6);
+/// How long detection waits for the fan loop to hand its curves back before it starts. The
+/// loop notices within one interval; the second one leaves room to retry a failed release,
+/// and the rest is for the hardware access itself.
+fn pause_wait(interval: Duration) -> Duration {
+    interval * 2 + Duration::from_secs(2)
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -338,8 +342,9 @@ impl Daemon {
 
 /// Wait for the fan loop to hand its curves back; false if it did not.
 fn wait_for_pause(daemon: &Daemon) -> bool {
-    let steps = (PAUSE_WAIT.as_millis() / 100) as usize;
-    for _ in 0..steps {
+    let interval = Duration::from_millis(daemon.config.fan_interval_ms);
+    let deadline = Instant::now() + pause_wait(interval);
+    while Instant::now() < deadline {
         if daemon.loop_paused.load(Ordering::SeqCst) {
             return true;
         }
@@ -416,4 +421,26 @@ fn run_detection(daemon: &Arc<Daemon>, pwms: &[u8]) {
     eprintln!("fans: detection finished: {:?}", detection.message);
     *lock(&daemon.detect) = detection;
     daemon.probing.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::tests::daemon;
+
+    #[test]
+    fn detection_waits_longer_than_any_allowed_fan_interval() {
+        for ms in [500, 2000, 10_000] {
+            let interval = Duration::from_millis(ms);
+            assert!(pause_wait(interval) > interval * 2, "{ms} ms");
+        }
+        let (daemon, _directory) = daemon("pause");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                daemon.loop_paused.store(true, Ordering::SeqCst);
+            });
+            assert!(wait_for_pause(&daemon));
+        });
+    }
 }

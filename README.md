@@ -516,6 +516,8 @@ stops and removes it, but keeps `/var/lib/astracore`. Without pacman, run
 `cargo build --release --workspace`, then
 `sudo ./target/release/astra-helper install --execute`. The helper does the
 same into `/usr/local/bin`. Without `--execute`, it only previews.
+Installing again replaces the binaries and restarts the service. A module that cannot be
+loaded (`nct6775` on a board without such a chip) only gives a warning.
 
 **How it works.** While astrad is running, `lighting set --execute` goes through
 its socket, `/run/astracore/astrad.sock`. The output is labeled "via astrad",

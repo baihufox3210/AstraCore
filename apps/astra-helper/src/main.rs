@@ -58,6 +58,8 @@ enum Action {
     Run {
         program: &'static str,
         args: &'static [&'static str],
+        /// The installation is still useful when this fails; warn and go on.
+        optional: bool,
     },
 }
 
@@ -67,7 +69,7 @@ impl Action {
             Self::Write { path, .. } => format!("write   {}", path.display()),
             Self::Copy { from, to } => format!("install {} -> {}", from.display(), to.display()),
             Self::Remove { path } => format!("remove  {}", path.display()),
-            Self::Run { program, args } => format!("run     {program} {}", args.join(" ")),
+            Self::Run { program, args, .. } => format!("run     {program} {}", args.join(" ")),
         }
     }
 
@@ -94,7 +96,7 @@ impl Action {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 result => result,
             },
-            Self::Run { program, args } => {
+            Self::Run { program, args, .. } => {
                 let status = process::Command::new(program).args(*args).status()?;
                 if status.success() {
                     Ok(())
@@ -137,7 +139,13 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
             to: bin_dir.join(binary),
         });
     }
-    actions.extend([
+    actions.extend(service_actions(bin_dir));
+    Ok(actions)
+}
+
+/// Everything `install` does after copying the binaries.
+fn service_actions(bin_dir: &Path) -> Vec<Action> {
+    vec![
         Action::Write {
             path: UNIT_PATH.into(),
             content: render_unit(bin_dir),
@@ -146,39 +154,52 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
             path: MODULES_PATH.into(),
             content: MODULES.to_owned(),
         },
+        // nct6775 refuses to load on a board without such a chip.
         Action::Run {
             program: "modprobe",
             args: &["-a", "i2c-dev", "nct6775"],
+            optional: true,
         },
-        Action::Run {
-            program: "systemctl",
-            args: &["daemon-reload"],
-        },
-        Action::Run {
-            program: "systemctl",
-            args: &["enable", "--now", "astrad.service"],
-        },
-    ]);
-    Ok(actions)
+        systemctl(&["daemon-reload"]),
+        systemctl(&["enable", "astrad.service"]),
+        // Not `enable --now`, which leaves an already running older version in place.
+        systemctl(&["restart", "astrad.service"]),
+    ]
+}
+
+fn systemctl(args: &'static [&'static str]) -> Action {
+    Action::Run {
+        program: "systemctl",
+        args,
+        optional: false,
+    }
 }
 
 fn uninstall_actions() -> Vec<Action> {
     vec![
-        Action::Run {
-            program: "systemctl",
-            args: &["disable", "--now", "astrad.service"],
-        },
+        systemctl(&["disable", "--now", "astrad.service"]),
         Action::Remove {
             path: UNIT_PATH.into(),
         },
         Action::Remove {
             path: MODULES_PATH.into(),
         },
-        Action::Run {
-            program: "systemctl",
-            args: &["daemon-reload"],
-        },
+        systemctl(&["daemon-reload"]),
     ]
+}
+
+/// Apply `actions` in order, stopping at the first failure that is not optional.
+fn apply_all(actions: &[Action]) -> io::Result<()> {
+    for action in actions {
+        println!("{}", action.describe());
+        match action.apply() {
+            Err(error) if matches!(action, Action::Run { optional: true, .. }) => {
+                eprintln!("warning: {error}; continuing without it");
+            }
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> io::Result<()> {
@@ -186,15 +207,13 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Install { bin_dir, execute } => (install_actions(&bin_dir)?, execute),
         Command::Uninstall { execute } => (uninstall_actions(), execute),
     };
-    for action in &actions {
-        println!("{}", action.describe());
-        if execute {
-            action.apply()?;
-        }
-    }
     if execute {
+        apply_all(&actions)?;
         println!("Done. Set lighting once with: astra lighting set all <RRGGBB> --execute");
     } else {
+        for action in &actions {
+            println!("{}", action.describe());
+        }
         println!("Preview only; add --execute (with sudo) to apply");
     }
     Ok(())
@@ -213,6 +232,42 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loading_modules_may_fail() {
+        let failing = |optional| Action::Run {
+            program: "false",
+            args: &[],
+            optional,
+        };
+        let missing = Action::Run {
+            program: "astracore-test-missing",
+            args: &[],
+            optional: true,
+        };
+        apply_all(&[failing(true), missing]).unwrap();
+        assert!(apply_all(&[failing(false)]).is_err());
+
+        for action in service_actions(Path::new("/usr/local/bin")) {
+            if let Action::Run {
+                program, optional, ..
+            } = action
+            {
+                assert_eq!(optional, program == "modprobe", "{program}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reinstall_restarts_the_service_with_the_new_unit() {
+        let steps: Vec<_> = service_actions(Path::new("/usr/local/bin"))
+            .iter()
+            .map(Action::describe)
+            .collect();
+        let at = |step: &str| steps.iter().position(|s| s.contains(step)).expect(step);
+        assert!(at("astrad.service") < at("daemon-reload"));
+        assert!(at("daemon-reload") < at("restart astrad.service"));
+    }
 
     #[test]
     fn unit_template_is_fully_rendered() {
