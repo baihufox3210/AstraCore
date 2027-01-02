@@ -1,4 +1,9 @@
-# AstraCore
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="AstraCore" width="420">
+  </picture>
+</h1>
 
 ASUS Hardware I/O Framework for Linux.
 
