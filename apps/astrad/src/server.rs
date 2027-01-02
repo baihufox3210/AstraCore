@@ -354,7 +354,10 @@ pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
                 let _ = admit(daemon, &connections, stream);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
+                if let Err(error) = signals::wait_readable(listener.as_raw_fd()) {
+                    eprintln!("waiting for clients failed, retrying: {error}");
+                    signals::sleep(ACCEPT_RETRY);
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {

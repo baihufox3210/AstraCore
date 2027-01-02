@@ -65,9 +65,12 @@ impl Daemon {
     pub fn profiles(&self) -> ProfileReport {
         let recorded = self.recorded_profile();
         let custom = recorded.as_ref().and_then(|p| p.custom.clone());
+        // Once for all modes: this reads the fan chip.
+        let presets = self.presets();
+        let curves = &self.config.fan_curves;
         let profiles = Mode::ALL
             .into_iter()
-            .filter_map(|mode| self.resolve(mode, custom.as_ref()).ok())
+            .filter_map(|mode| cpu_profile::resolve(mode, custom.as_ref(), &presets, curves).ok())
             .collect();
         let cpu = CpuSummary::from(&cpu_pstate::inspect(Path::new(sysfs::CPU)));
         ProfileReport {
@@ -75,7 +78,7 @@ impl Daemon {
             in_sync: self.in_sync(&cpu),
             custom,
             profiles,
-            fan_presets: self.presets().keys().cloned().collect(),
+            fan_presets: presets.into_keys().collect(),
             cpu,
             last_error: lock(&self.profile_error).clone(),
         }
