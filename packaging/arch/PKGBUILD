@@ -2,7 +2,7 @@
 # release:  cd packaging/arch && makepkg -si
 # packaging/aur builds the released versions as `astracore`; this one takes its place.
 pkgname=astracore-local
-pkgver=0.1.0.r10.gfc2804c
+pkgver=0.1.0.r37.g4ae2486
 pkgrel=1
 pkgdesc="ASUS hardware I/O framework for Linux: native lighting, fan curves and the astrad service"
 arch=('x86_64')
@@ -49,16 +49,5 @@ check() {
 }
 
 package() {
-    local release="$srcdir/target/release"
-    install -Dm755 "$release/astra" "$release/astrad" "$release/astra-helper" -t "$pkgdir/usr/bin/"
-
-    cd "$_repo/packaging/systemd"
-    sed -e 's|@BINDIR@|/usr/bin|g' -e 's|@CONFIG@|/etc/astracore/astrad.json|g' astrad.service.in |
-        install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/astrad.service"
-    install -Dm644 astracore.sysusers "$pkgdir/usr/lib/sysusers.d/astracore.conf"
-    install -Dm644 astracore-modules.conf "$pkgdir/usr/lib/modules-load.d/astracore.conf"
-
-    cd "$_repo"
-    install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
-    install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+    PKGNAME=$pkgname "$_repo/packaging/install-files.sh" "$pkgdir" "$srcdir/target/release"
 }

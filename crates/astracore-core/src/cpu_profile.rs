@@ -107,6 +107,7 @@ impl Custom {
 
 impl Default for Custom {
     /// Starts from the balanced mode's CPU settings.
+    #[expect(clippy::expect_used, reason = "Balanced is a built-in mode")]
     fn default() -> Self {
         let (settings, _) = Mode::Balanced.builtin().expect("balanced is built in");
         Self {

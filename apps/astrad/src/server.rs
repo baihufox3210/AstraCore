@@ -2,7 +2,7 @@
 //! checked again per request using the kernel-reported peer credentials.
 use crate::{
     daemon::{Daemon, lock},
-    signals,
+    notify, signals,
 };
 use astracore_core::{
     lighting::Request as LightingRequest,
@@ -344,6 +344,7 @@ pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
     let listener = bind(path, daemon.client_gid, daemon.config.allow_active_sessions)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {}", path.display());
+    notify::ready();
     let connections = Arc::new(Connections::default());
     let mut failing = false;
     while !signals::stopping() {

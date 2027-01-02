@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use serde::Serialize;
 use std::path::PathBuf;
 

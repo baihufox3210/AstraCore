@@ -23,15 +23,15 @@ pub struct Daemon {
     pub config: ServiceConfig,
     pub policy: Policy,
     pub client_gid: Option<u32>,
-    /// Serializes lighting requests, from reading the recorded state to recording the result.
-    /// Taken before `state`, never while holding it.
+    /// Serializes lighting operations from planning through persistence. Taken before
+    /// `state`, never while holding it.
     pub(crate) hardware: Mutex<()>,
     pub(crate) state: Mutex<State>,
     pub(crate) restore: Mutex<Vec<RestoreEntry>>,
     pub fans: Mutex<Vec<FanStatus>>,
-    /// Outputs that could not be handed back to firmware. The fan loop retries them every
-    /// interval; the value tells whether the output is held at full speed meanwhile.
-    pub(crate) unreleased: Mutex<BTreeMap<u8, bool>>,
+    /// Outputs that could not be handed back to firmware, and why. The fan loop retries
+    /// them every interval and starts no curve meanwhile.
+    pub(crate) fan_release_pending: Mutex<BTreeMap<u8, String>>,
     /// Error of the last write per lighting alias.
     pub(crate) lighting_errors: Mutex<BTreeMap<String, String>>,
     /// Cached readiness per lighting alias, so polling does not rescan devices.
@@ -132,7 +132,7 @@ impl Daemon {
             state: Mutex::new(state),
             restore: Mutex::new(Vec::new()),
             fans: Mutex::new(Vec::new()),
-            unreleased: Mutex::new(BTreeMap::new()),
+            fan_release_pending: Mutex::new(BTreeMap::new()),
             lighting_errors: Mutex::new(BTreeMap::new()),
             availability: Mutex::new(BTreeMap::new()),
             config,
@@ -154,7 +154,7 @@ impl Daemon {
             lighting_config,
             state_file: self.config.state_file.clone(),
             restore: lock(&self.restore).clone(),
-            fans: lock(&self.fans).clone(),
+            fans: self.fan_statuses(),
             profile,
             fan: Some(self.fan_plan().1),
             profile_error: lock(&self.profile_error).clone(),

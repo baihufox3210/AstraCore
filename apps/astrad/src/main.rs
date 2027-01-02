@@ -5,17 +5,18 @@ mod fan_detect;
 mod fan_presets;
 mod fans;
 mod lighting;
+mod notify;
 mod profile;
 mod server;
 mod signals;
 
 use astracore_core::{
+    fan_map,
     service::{DEFAULT_CONFIG, DEFAULT_STATE, LEGACY_STATE, ServiceConfig, State, carry_over},
     telemetry::Sampler,
 };
 use clap::Parser;
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -28,8 +29,8 @@ use std::{
 struct Args {
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// Return every configured fan-curve channel to firmware control, then exit.
-    /// Used by systemd's ExecStopPost so a crash never leaves fans in manual mode.
+    /// Restore recorded manual fan channels to firmware control, then exit.
+    /// Used by systemd's ExecStopPost to recover after a crash.
     #[arg(long)]
     release_fans: bool,
     /// Diagnostic: ignore the built-in board profile, as on a board AstraCore does not know.
@@ -95,6 +96,7 @@ fn run(args: Args) -> io::Result<()> {
         thread::spawn(move || fans::run(&daemon))
     });
     let served = server::serve(&daemon);
+    notify::stopping();
     signals::request_stop();
     for handle in [fans, restore, profile].into_iter().flatten() {
         let _ = handle.join();
@@ -103,27 +105,24 @@ fn run(args: Args) -> io::Result<()> {
     served
 }
 
-/// Hand back every output astrad may have been driving: the configuration's, the saved
-/// presets' and every one it ever took over (its firmware mode was recorded first), each
-/// restored to the mode recorded for it, so a crash never leaves a fan at a manual duty.
-/// Outputs that were never touched are left alone. A broken configuration must not prevent
-/// this, so whatever can still be read from it is used.
+/// Hand back every output astrad took over (its firmware mode was recorded first) and that is
+/// still under manual control, so a crash never leaves a fan at a manual duty. A broken
+/// configuration must not prevent this, so whatever can still be read from it is used.
 fn release_fans(path: &Path) -> io::Result<()> {
     let config = ServiceConfig::load(path).unwrap_or_else(|error| {
         eprintln!("astrad: {error}; releasing the fans without a valid configuration");
         ServiceConfig::salvage(path)
     });
-    let mut channels = config.fan_channels();
-    let mut recorded = BTreeMap::new();
-    match State::load(&config.state_file) {
-        Ok(state) => {
-            channels.extend(state.user_fan_presets.values().flatten().map(|c| c.channel));
-            channels.extend(state.firmware_enable.keys());
-            recorded = state.firmware_enable;
-        }
-        Err(error) => eprintln!("astrad: cannot read the recorded fan modes: {error}"),
+    let state = State::load(&config.state_file)?;
+    if state.firmware_enable.is_empty() {
+        return Ok(());
     }
-    channels.sort_unstable();
-    channels.dedup();
-    fans::release_all(&channels, &recorded)
+    let hardware = fan_presets::fan_hardware()?;
+    let board = astracore_discovery::discover_board().ok();
+    let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
+    if state.fan_fingerprint.as_deref() != Some(&fingerprint) {
+        eprintln!("fans: skipping emergency restore for a different hardware fingerprint");
+        return Ok(());
+    }
+    fans::release_all(&state.firmware_enable)
 }

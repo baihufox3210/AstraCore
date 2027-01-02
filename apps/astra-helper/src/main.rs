@@ -1,5 +1,6 @@
 //! Installs or removes astrad without a package manager. Previews by default;
 //! `--execute` (as root) installs files, loads modules and enables the service.
+#![forbid(unsafe_code)]
 use astracore_core::service::DEFAULT_CONFIG;
 use clap::{Parser, Subcommand};
 use std::{
@@ -14,6 +15,9 @@ const UNIT_PATH: &str = "/etc/systemd/system/astrad.service";
 const MODULES_PATH: &str = "/etc/modules-load.d/astracore.conf";
 /// i2c-dev exposes ENE controllers; nct6775 exposes fan PWM channels.
 const MODULES: &str = include_str!("../../../packaging/systemd/astracore-modules.conf");
+const SYSUSERS_PATH: &str = "/etc/sysusers.d/astracore.conf";
+/// Declares the `astracore` group whose members may use the astrad socket.
+const SYSUSERS: &str = include_str!("../../../packaging/systemd/astracore.sysusers");
 
 #[derive(Parser)]
 #[command(
@@ -36,7 +40,7 @@ enum Command {
         #[arg(long)]
         execute: bool,
     },
-    /// Disable the service and remove the unit and module file (keeps state)
+    /// Disable the service and remove the unit, module and sysusers files (keeps state)
     Uninstall {
         #[arg(long)]
         execute: bool,
@@ -139,12 +143,12 @@ fn install_actions(bin_dir: &Path) -> io::Result<Vec<Action>> {
             to: bin_dir.join(binary),
         });
     }
-    actions.extend(service_actions(bin_dir));
+    actions.extend(system_actions(bin_dir));
     Ok(actions)
 }
 
-/// Everything `install` does after copying the binaries.
-fn service_actions(bin_dir: &Path) -> Vec<Action> {
+/// Unit, module, group and service steps that follow copying the binaries.
+fn system_actions(bin_dir: &Path) -> Vec<Action> {
     vec![
         Action::Write {
             path: UNIT_PATH.into(),
@@ -153,6 +157,15 @@ fn service_actions(bin_dir: &Path) -> Vec<Action> {
         Action::Write {
             path: MODULES_PATH.into(),
             content: MODULES.to_owned(),
+        },
+        Action::Write {
+            path: SYSUSERS_PATH.into(),
+            content: SYSUSERS.to_owned(),
+        },
+        Action::Run {
+            program: "systemd-sysusers",
+            args: &["astracore.conf"],
+            optional: false,
         },
         // nct6775 refuses to load on a board without such a chip.
         Action::Run {
@@ -183,6 +196,10 @@ fn uninstall_actions() -> Vec<Action> {
         },
         Action::Remove {
             path: MODULES_PATH.into(),
+        },
+        // The group itself is kept, like the state directory; `groupdel astracore` removes it.
+        Action::Remove {
+            path: SYSUSERS_PATH.into(),
         },
         systemctl(&["daemon-reload"]),
     ]
@@ -248,7 +265,7 @@ mod tests {
         apply_all(&[failing(true), missing]).unwrap();
         assert!(apply_all(&[failing(false)]).is_err());
 
-        for action in service_actions(Path::new("/usr/local/bin")) {
+        for action in system_actions(Path::new("/usr/local/bin")) {
             if let Action::Run {
                 program, optional, ..
             } = action
@@ -260,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_reinstall_restarts_the_service_with_the_new_unit() {
-        let steps: Vec<_> = service_actions(Path::new("/usr/local/bin"))
+        let steps: Vec<_> = system_actions(Path::new("/usr/local/bin"))
             .iter()
             .map(Action::describe)
             .collect();
@@ -272,11 +289,31 @@ mod tests {
     #[test]
     fn unit_template_is_fully_rendered() {
         let unit = render_unit(Path::new("/usr/local/bin"));
-        assert!(!unit.contains('@'));
+        // No @PLACEHOLDER@ is left (systemd's own @syscall-sets are fine).
+        assert!(!unit.contains("@BINDIR@") && !unit.contains("@CONFIG@"));
+        assert!(unit.contains("SystemCallFilter=@system-service"));
         assert!(
             unit.contains("ExecStart=/usr/local/bin/astrad --config /etc/astracore/astrad.json")
         );
         assert!(unit.contains("--release-fans"));
         assert_eq!(MODULES, "i2c-dev\nnct6775\n");
+    }
+
+    #[test]
+    fn sysusers_group_is_created_before_the_service_starts() {
+        assert!(SYSUSERS.contains("g astracore"));
+        let steps: Vec<_> = system_actions(Path::new("/usr/local/bin"))
+            .iter()
+            .map(Action::describe)
+            .collect();
+        let position = |needle: &str| steps.iter().position(|step| step.contains(needle));
+        let sysusers = position("systemd-sysusers").unwrap();
+        assert!(position(SYSUSERS_PATH).unwrap() < sysusers);
+        assert!(sysusers < position("restart astrad.service").unwrap());
+        assert!(
+            uninstall_actions()
+                .iter()
+                .any(|action| action.describe().contains(SYSUSERS_PATH))
+        );
     }
 }

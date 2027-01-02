@@ -3,7 +3,7 @@ use astracore_backends::fan_hwmon;
 use astracore_discovery::{hwmon, sysfs};
 pub use astracore_hal::{PwmOutput, TemperatureSensor};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::{io, path::PathBuf};
 
 /// Lowest manual duty a curve may request; matches the backend's manual range.
 pub const MIN_PERCENT: u8 = 30;
@@ -135,10 +135,10 @@ impl FanCurve {
         if celsius >= last.celsius {
             return last.percent;
         }
-        let pair = points
-            .windows(2)
-            .find(|pair| celsius <= pair[1].celsius)
-            .expect("temperature is within the curve range");
+        // first < celsius < last, so some segment always contains the temperature.
+        let Some(pair) = points.windows(2).find(|pair| celsius <= pair[1].celsius) else {
+            return last.percent;
+        };
         let (low, high) = (pair[0], pair[1]);
         let fraction = (celsius - low.celsius) / (high.celsius - low.celsius);
         let duty = f64::from(low.percent) + fraction * f64::from(high.percent - low.percent);
@@ -252,11 +252,20 @@ impl ThermalGuard {
 /// Reads one hwmon temperature; the chip/label pair must be unique.
 pub struct HwmonTemperature {
     sensor: SensorRef,
+    root: PathBuf,
 }
 
 impl HwmonTemperature {
     pub fn new(sensor: SensorRef) -> Self {
-        Self { sensor }
+        Self::at(sysfs::HWMON, sensor)
+    }
+
+    /// Read from another hwmon class directory (tests use a fixture tree).
+    pub fn at(root: impl Into<PathBuf>, sensor: SensorRef) -> Self {
+        Self {
+            sensor,
+            root: root.into(),
+        }
     }
 }
 
@@ -266,7 +275,7 @@ impl TemperatureSensor for HwmonTemperature {
     }
 
     fn read_celsius(&mut self) -> io::Result<f64> {
-        let readings = hwmon::temperatures(sysfs::HWMON, &self.sensor.chip, |label| {
+        let readings = hwmon::temperatures(&self.root, &self.sensor.chip, |label| {
             label == self.sensor.label
         })?;
         match readings.as_slice() {
@@ -289,6 +298,7 @@ impl TemperatureSensor for HwmonTemperature {
 pub struct HwmonPwm {
     channel: u8,
     firmware_enable: Option<u8>,
+    root: PathBuf,
 }
 
 impl HwmonPwm {
@@ -300,10 +310,22 @@ impl HwmonPwm {
 
     /// As [`new`](Self::new), restoring `firmware_enable` on release.
     pub fn with_firmware_enable(channel: u8, firmware_enable: Option<u8>) -> io::Result<Self> {
-        fan_hwmon::validate_channel(Path::new(sysfs::HWMON), channel)?;
+        Self::at(sysfs::HWMON, channel, firmware_enable)
+    }
+
+    /// As [`with_firmware_enable`](Self::with_firmware_enable) under another hwmon class
+    /// directory (tests use a fixture tree).
+    pub fn at(
+        root: impl Into<PathBuf>,
+        channel: u8,
+        firmware_enable: Option<u8>,
+    ) -> io::Result<Self> {
+        let root = root.into();
+        fan_hwmon::validate_channel(&root, channel)?;
         Ok(Self {
             channel,
             firmware_enable,
+            root,
         })
     }
 }
@@ -314,15 +336,11 @@ impl PwmOutput for HwmonPwm {
     }
 
     fn set_percent(&mut self, percent: u8) -> io::Result<()> {
-        fan_hwmon::set_manual(Path::new(sysfs::HWMON), self.channel, percent)
+        fan_hwmon::set_manual(&self.root, self.channel, percent)
     }
 
     fn release(&mut self) -> io::Result<()> {
-        fan_hwmon::restore_firmware_auto(
-            Path::new(sysfs::HWMON),
-            self.channel,
-            self.firmware_enable,
-        )
+        fan_hwmon::restore_firmware_auto(&self.root, self.channel, self.firmware_enable)
     }
 }
 
@@ -489,5 +507,205 @@ mod tests {
         assert!(controller.tick().is_err(), "implausible reading");
         controller.release().unwrap();
         assert_eq!(*log.borrow(), ["set 40", "set 75", "set 67", "release"]);
+    }
+
+    #[derive(Default)]
+    struct FailingPwm(Rc<RefCell<u32>>);
+    impl PwmOutput for FailingPwm {
+        fn describe(&self) -> String {
+            "failing".into()
+        }
+        fn set_percent(&mut self, _: u8) -> io::Result<()> {
+            *self.0.borrow_mut() += 1;
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        }
+        fn release(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_retried_not_remembered() {
+        let readings = Rc::new(RefCell::new(vec![Ok(50.0), Ok(50.0)]));
+        let attempts = Rc::new(RefCell::new(0));
+        let mut controller =
+            CurveController::new(curve(), FakeSensor(readings), FailingPwm(attempts.clone()))
+                .unwrap();
+        assert!(controller.tick().is_err());
+        assert!(controller.tick().is_err(), "same duty is written again");
+        assert_eq!(*attempts.borrow(), 2);
+    }
+
+    #[test]
+    fn a_sensor_error_writes_nothing() {
+        let readings = Rc::new(RefCell::new(vec![
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            Ok(f64::NAN),
+        ]));
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut controller =
+            CurveController::new(curve(), FakeSensor(readings), FakePwm(log.clone())).unwrap();
+        assert!(controller.tick().is_err());
+        assert!(controller.tick().is_err(), "NaN is implausible");
+        assert!(log.borrow().is_empty());
+    }
+
+    /// A hwmon class directory with a k10temp CPU sensor and an nct6799 whose pwm2 is in
+    /// Smart Fan IV mode, removed on drop.
+    struct Sysfs(PathBuf);
+
+    impl Sysfs {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("astracore-fan-curve-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let cpu = root.join("hwmon1");
+            std::fs::create_dir_all(&cpu).unwrap();
+            std::fs::write(cpu.join("name"), "k10temp\n").unwrap();
+            std::fs::write(cpu.join("temp1_label"), "Tctl\n").unwrap();
+            std::fs::write(cpu.join("temp1_input"), "50000\n").unwrap();
+            let fans = root.join("hwmon2");
+            std::fs::create_dir_all(&fans).unwrap();
+            for (attr, value) in [
+                ("name", "nct6799"),
+                ("fan2_input", "900"),
+                ("pwm2", "94"),
+                ("pwm2_enable", "5"),
+                ("pwm2_mode", "1"),
+            ] {
+                std::fs::write(fans.join(attr), format!("{value}\n")).unwrap();
+            }
+            Self(root)
+        }
+
+        fn set_cpu(&self, milli_celsius: i64) {
+            std::fs::write(
+                self.0.join("hwmon1/temp1_input"),
+                format!("{milli_celsius}\n"),
+            )
+            .unwrap();
+        }
+
+        fn pwm(&self, attr: &str) -> String {
+            std::fs::read_to_string(self.0.join("hwmon2").join(attr))
+                .unwrap()
+                .trim()
+                .to_owned()
+        }
+    }
+
+    impl Drop for Sysfs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn drives_and_releases_a_sysfs_channel_end_to_end() {
+        let sysfs = Sysfs::new("e2e");
+        let sensor = SensorRef {
+            chip: "k10temp".into(),
+            label: "Tctl".into(),
+        };
+        let mut controller = CurveController::new(
+            curve(),
+            HwmonTemperature::at(&sysfs.0, sensor),
+            HwmonPwm::at(&sysfs.0, 2, Some(5)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(controller.sensor_name(), "k10temp/Tctl");
+
+        // 50 °C → 40 % → raw 102, after switching the channel to manual.
+        assert_eq!(controller.tick().unwrap().percent, 40);
+        assert_eq!(
+            (sysfs.pwm("pwm2_enable"), sysfs.pwm("pwm2")),
+            ("1".into(), "102".into())
+        );
+
+        sysfs.set_cpu(80_000);
+        assert_eq!(controller.tick().unwrap().percent, 100);
+        assert_eq!(sysfs.pwm("pwm2"), "255");
+
+        // The sensor disappears: the tick fails and the caller releases to firmware.
+        std::fs::remove_file(sysfs.0.join("hwmon1/temp1_input")).unwrap();
+        assert!(controller.tick().is_err());
+        controller.release().unwrap();
+        assert_eq!(
+            sysfs.pwm("pwm2_enable"),
+            "5",
+            "recorded firmware mode restored"
+        );
+    }
+
+    #[test]
+    fn refuses_a_channel_the_controller_does_not_have() {
+        let sysfs = Sysfs::new("missing");
+        assert!(HwmonPwm::at(&sysfs.0, 3, None).is_err());
+        let error = HwmonTemperature::at(
+            &sysfs.0,
+            SensorRef {
+                chip: "k10temp".into(),
+                label: "Tccd1".into(),
+            },
+        )
+        .read_celsius()
+        .unwrap_err();
+        assert!(error.to_string().contains("not found"));
+    }
+}
+
+/// Property tests: any curve that passes validation behaves sanely at every temperature.
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Valid curves: increasing temperatures, non-decreasing duty from 30 ending at 100.
+    fn valid_curve() -> impl Strategy<Value = FanCurve> {
+        (2usize..=8)
+            .prop_flat_map(|n| {
+                (
+                    prop::collection::vec(1.0f64..15.0, n),
+                    prop::collection::vec(0u8..=10, n - 1),
+                    -10.0f64..60.0,
+                )
+            })
+            .prop_map(|(steps, rises, start)| {
+                let mut celsius = start;
+                let mut percent = MIN_PERCENT;
+                let mut points = Vec::new();
+                for (index, step) in steps.iter().enumerate() {
+                    points.push(CurvePoint { celsius, percent });
+                    celsius += step;
+                    percent = (percent + rises.get(index).copied().unwrap_or(0)).min(100);
+                }
+                points.last_mut().unwrap().percent = 100;
+                FanCurve {
+                    channel: 2,
+                    sensor: SensorRef {
+                        chip: "k10temp".into(),
+                        label: "Tctl".into(),
+                    },
+                    points,
+                    hysteresis_celsius: 3.0,
+                }
+            })
+            .prop_filter("valid", |curve| curve.validate().is_ok())
+    }
+
+    proptest! {
+        #[test]
+        fn duty_stays_in_range_and_never_falls_as_it_warms(
+            curve in valid_curve(),
+            a in -30.0f64..160.0,
+            b in -30.0f64..160.0,
+        ) {
+            let (low, high) = if a <= b { (a, b) } else { (b, a) };
+            let (duty_low, duty_high) = (curve.duty_at(low), curve.duty_at(high));
+            prop_assert!((MIN_PERCENT..=100).contains(&duty_low));
+            prop_assert!(duty_low <= duty_high, "{low} °C → {duty_low}%, {high} °C → {duty_high}%");
+            let last = curve.points.last().unwrap();
+            prop_assert_eq!(curve.duty_at(last.celsius + 1.0), 100);
+        }
     }
 }

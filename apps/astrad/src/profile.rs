@@ -1,6 +1,7 @@
 //! CPU profiles: apply, record, restore at boot, and live telemetry.
 use crate::{
     daemon::{Daemon, lock},
+    fan_presets::exclude_pumps,
     signals,
 };
 use astracore_core::{
@@ -49,7 +50,10 @@ fn apply_cpu(settings: &Settings) -> io::Result<()> {
 
 impl Daemon {
     pub(crate) fn resolve(&self, mode: Mode, custom: Option<&Custom>) -> io::Result<Profile> {
-        cpu_profile::resolve(mode, custom, &self.presets(), &self.config.fan_curves)
+        let mut profile =
+            cpu_profile::resolve(mode, custom, &self.presets(), &self.config.fan_curves)?;
+        exclude_pumps(&self.pump_pwms(), &mut profile.fan);
+        Ok(profile)
     }
 
     pub(crate) fn recorded_profile(&self) -> Option<ProfileState> {
@@ -66,11 +70,15 @@ impl Daemon {
         let recorded = self.recorded_profile();
         let custom = recorded.as_ref().and_then(|p| p.custom.clone());
         // Once for all modes: this reads the fan chip.
-        let presets = self.presets();
+        let (presets, pumps) = (self.presets(), self.pump_pwms());
         let curves = &self.config.fan_curves;
         let profiles = Mode::ALL
             .into_iter()
             .filter_map(|mode| cpu_profile::resolve(mode, custom.as_ref(), &presets, curves).ok())
+            .map(|mut profile| {
+                exclude_pumps(&pumps, &mut profile.fan);
+                profile
+            })
             .collect();
         let cpu = CpuSummary::from(&cpu_pstate::inspect(Path::new(sysfs::CPU)));
         ProfileReport {
@@ -91,7 +99,6 @@ impl Daemon {
         profile: &Profile,
         custom: Option<Custom>,
     ) -> io::Result<ProfileResult> {
-        let _cpu = lock(&self.cpu);
         let applied = match cpu_pstate::apply(Path::new(sysfs::CPU), &profile.cpu) {
             Ok(state) => state,
             Err(error) => {
@@ -138,6 +145,7 @@ impl Daemon {
                 "custom settings can only be given with the custom profile",
             ));
         }
+        let _cpu = lock(&self.cpu);
         let stored = self.recorded_profile().and_then(|p| p.custom);
         let profile = self.resolve(mode, custom.as_ref().or(stored.as_ref()))?;
         if !execute {

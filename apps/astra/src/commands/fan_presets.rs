@@ -2,7 +2,7 @@
 //! daemon; a rejected request changes nothing.
 use crate::{
     cli::{PresetAction, RoleArg},
-    output::{CliResult, print_json},
+    output::{CliResult, print_json, write_json},
 };
 use astracore_core::{
     fan_curve::FanCurve,
@@ -28,7 +28,11 @@ fn describe_curve(curve: &FanCurve) -> String {
     )
 }
 
-fn describe_preset(preset: &FanPresetInfo, active: Option<&str>) {
+fn write_preset(
+    out: &mut impl std::io::Write,
+    preset: &FanPresetInfo,
+    active: Option<&str>,
+) -> std::io::Result<()> {
     let source = match preset.source {
         PresetSource::Config => "config (read-only)",
         PresetSource::User if preset.overrides_config => "saved, replaces config",
@@ -40,7 +44,8 @@ fn describe_preset(preset: &FanPresetInfo, active: Option<&str>) {
     } else {
         " "
     };
-    println!(
+    writeln!(
+        out,
         "{marker} {}  {source}  used by: {}",
         preset.name,
         if modes.is_empty() {
@@ -48,13 +53,18 @@ fn describe_preset(preset: &FanPresetInfo, active: Option<&str>) {
         } else {
             modes.join(", ")
         }
-    );
+    )?;
     if let Some(problem) = &preset.problem {
-        println!("      not applied on this machine: {problem}");
+        writeln!(out, "      not applied on this machine: {problem}")?;
     }
     for curve in &preset.curves {
-        println!("      {}", describe_curve(curve));
+        writeln!(out, "      {}", describe_curve(curve))?;
     }
+    Ok(())
+}
+
+fn describe_preset(preset: &FanPresetInfo, active: Option<&str>) {
+    let _ = write_preset(&mut std::io::stdout().lock(), preset, active);
 }
 
 fn role_name(role: FanRole) -> &'static str {
@@ -174,27 +184,53 @@ pub fn list(socket: &Path, json: bool) -> CliResult {
     Ok(())
 }
 
-fn print_result(result: &FanPresetResult, json: bool, saved: bool) -> CliResult {
+fn render_preset_result(
+    out: &mut impl std::io::Write,
+    result: &FanPresetResult,
+    json: bool,
+    saved: bool,
+) -> CliResult {
     if json {
-        return print_json(serde_json::to_value(result)?);
-    }
-    if let Some(preset) = &result.preset {
-        describe_preset(preset, None);
-    }
-    if !result.executed {
-        println!("Preview only (valid); add --execute to save and apply");
-        return Ok(());
-    }
-    if let Some(error) = &result.persist_error {
-        eprintln!("warning: applied, but not saved for the next boot: {error}");
-    }
-    let action = if saved { "Saved" } else { "Deleted" };
-    if result.applied {
-        println!("{action}; the running fan curves changed and take effect within a few seconds");
+        write_json(out, serde_json::to_value(result)?)?;
     } else {
-        println!("{action}; no running profile uses it, so nothing changed yet");
+        if let Some(preset) = &result.preset {
+            write_preset(out, preset, None)?;
+        }
+        if !result.executed {
+            writeln!(out, "Preview only (valid); add --execute to save and apply")?;
+            return Ok(());
+        }
+        if result.persist_error.is_none() {
+            let action = if saved { "Saved" } else { "Deleted" };
+            if result.applied {
+                writeln!(
+                    out,
+                    "{action}; the running fan curves changed and take effect within a few seconds"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{action}; no running profile uses it, so nothing changed yet"
+                )?;
+            }
+        }
+    }
+    if result.executed
+        && let Some(error) = &result.persist_error
+    {
+        let prefix = match (saved, result.applied) {
+            (true, true) => "applied, but preset could not be saved for the next boot",
+            (true, false) => "preset could not be saved for the next boot",
+            (false, true) => "applied, but preset deletion could not be saved for the next boot",
+            (false, false) => "preset deletion could not be saved for the next boot",
+        };
+        return Err(std::io::Error::other(format!("{prefix}: {error}")).into());
     }
     Ok(())
+}
+
+fn print_result(result: &FanPresetResult, json: bool, saved: bool) -> CliResult {
+    render_preset_result(&mut std::io::stdout().lock(), result, json, saved)
 }
 
 pub fn run(socket: &Path, action: PresetAction) -> CliResult {
@@ -304,4 +340,45 @@ pub fn reset(socket: &Path, execute: bool, everything: bool) -> CliResult {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fan_preset_persist_error_fails_without_false_success() {
+        let save_result = FanPresetResult {
+            executed: true,
+            preset: None,
+            applied: true,
+            persist_error: Some("disk full".into()),
+        };
+        let mut out = Vec::new();
+        let err = render_preset_result(&mut out, &save_result, false, true).unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(!stdout.contains("Saved;"), "stdout: {stdout}");
+        assert!(err.to_string().contains("could not be saved"));
+        assert!(err.to_string().contains("disk full"));
+
+        let delete_result = FanPresetResult {
+            executed: true,
+            preset: None,
+            applied: false,
+            persist_error: Some("permission denied".into()),
+        };
+        let mut out = Vec::new();
+        let err = render_preset_result(&mut out, &delete_result, false, false).unwrap_err();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(!stdout.contains("Deleted;"), "stdout: {stdout}");
+        assert!(err.to_string().contains("deletion could not be saved"));
+        assert!(err.to_string().contains("permission denied"));
+
+        let mut json_out = Vec::new();
+        let err = render_preset_result(&mut json_out, &save_result, true, true).unwrap_err();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["persist_error"], "disk full");
+        assert!(err.to_string().contains("disk full"));
+    }
 }

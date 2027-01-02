@@ -134,24 +134,23 @@ impl Daemon {
     /// be restored exactly. An output that is already under manual control has no mode to
     /// remember and is left unrecorded.
     pub(crate) fn record_firmware_modes(&self, pwms: &[u8]) -> io::Result<()> {
-        let mut modes = Vec::new();
+        let mut modes = BTreeMap::new();
         for &pwm in pwms {
-            if self.firmware_enable(pwm).is_some() {
-                continue;
-            }
             let mode = fan_hwmon::current_enable(hwmon_root(), pwm)?;
             if mode != 1 {
-                modes.push((pwm, mode));
+                modes.insert(pwm, mode);
+            } else if self.firmware_enable(pwm).is_none() {
+                return Err(invalid(format!(
+                    "pwm{pwm} is manual and has no recorded firmware mode"
+                )));
             }
         }
         // Not kept in memory when saving fails, or the next attempt would take the output
         // over although its mode is not on disk for `--release-fans`.
-        self.update_state(|state| {
-            for (pwm, mode) in modes {
-                state.firmware_enable.entry(pwm).or_insert(mode);
-            }
-        })
-        .map_err(|error| io::Error::other(format!("cannot save the firmware fan modes: {error}")))
+        self.update_state(|state| state.firmware_enable.extend(modes))
+            .map_err(|error| {
+                io::Error::other(format!("cannot save the firmware fan modes: {error}"))
+            })
     }
 
     pub(crate) fn firmware_enable(&self, pwm: u8) -> Option<u8> {
@@ -166,9 +165,9 @@ impl Daemon {
     /// As [`release_channel`](Self::release_channel), leaving a failure to the fan loop,
     /// which retries it until it succeeds.
     pub(crate) fn hand_back(&self, pwm: u8) -> io::Result<()> {
-        self.release_channel(pwm).inspect_err(|_| {
-            lock(&self.unreleased).entry(pwm).or_insert(false);
-        })
+        let result = self.release_channel(pwm);
+        self.track_release(pwm, &result);
+        result
     }
 
     /// Confirm (or, with `None`, unconfirm) what is connected to an output. The board
@@ -193,6 +192,9 @@ impl Daemon {
         }
         {
             let _serialize = lock(&self.cpu);
+            if self.probing.load(Ordering::SeqCst) {
+                return Err(invalid("fan detection is running; wait for it to finish"));
+            }
             self.update_state(|state| {
                 match role {
                     Some(role) => state.fan_roles.insert(pwm, role),
@@ -209,6 +211,7 @@ impl Daemon {
     /// Which outputs detection would raise, and why the others are skipped. With `execute`
     /// it starts the detection in the background and returns at once.
     pub fn detect_fans(self: &Arc<Self>, execute: bool) -> io::Result<FanDetectResult> {
+        let _serialize = lock(&self.cpu);
         self.sync_fan_hardware();
         let hardware = fan_hardware()?;
         let roles = self.roles();
@@ -259,7 +262,7 @@ impl Daemon {
         }
         {
             let mut detection = lock(&self.detect);
-            if detection.state == DetectState::Running {
+            if self.probing.load(Ordering::SeqCst) {
                 return Err(invalid("fan detection is already running"));
             }
             *detection = FanDetection {
@@ -271,6 +274,8 @@ impl Daemon {
             };
             result.detection = detection.clone();
         }
+        self.loop_paused.store(false, Ordering::SeqCst);
+        self.probing.store(true, Ordering::SeqCst);
         let daemon = self.clone();
         thread::spawn(move || run_detection(&daemon, &run));
         result.executed = true;
@@ -331,7 +336,6 @@ impl Daemon {
             match self.hand_back(pwm) {
                 Ok(()) => result.released.push(pwm),
                 Err(error) => {
-                    eprintln!("fans: pwm{pwm} could not be released: {error}");
                     result.release_errors.push(format!("pwm{pwm}: {error}"));
                 }
             }
@@ -357,7 +361,6 @@ fn wait_for_pause(daemon: &Daemon) -> bool {
 
 fn run_detection(daemon: &Arc<Daemon>, pwms: &[u8]) {
     // The fan loop releases its curves while this flag is set and resumes when it clears.
-    daemon.probing.store(true, Ordering::SeqCst);
     let detection = if wait_for_pause(daemon) {
         let mut io = SysfsIo { daemon };
         let channels = fan_probe::probe_all(
