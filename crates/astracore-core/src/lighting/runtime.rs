@@ -1,5 +1,5 @@
 //! Native device discovery, resolution and dispatch. Add backend-specific handling here.
-use super::{config::Device, info::Effect};
+use super::{config::Device, info::Effect, options::EffectOptions};
 use crate::util::invalid_data as invalid;
 use astracore_backends::{
     aura_hid, ene_smbus, ene_smbus::ExpectedIdentity, lianli_ipc, lianli_screen, scope_keyboard,
@@ -175,24 +175,40 @@ pub fn resolve_among(device: &Device, devices: &HidDevices) -> io::Result<Endpoi
 }
 
 /// Write `rgb` with `effect`. Planning has already checked that the backend supports the
-/// effect; backends without effects only ever receive Static.
+/// effect and its options.
 pub fn apply(
     device: &Device,
     endpoint: &Endpoint,
     rgb: Rgb,
     effect: Effect,
+    options: &EffectOptions,
     brightness: u8,
 ) -> io::Result<()> {
     let root = Path::new(sysfs::HID);
+    let missing = |backend: &str| invalid(format!("{backend} has no {effect} effect"));
     match (device, endpoint) {
         (Device::AuraArgb { headers, .. }, Endpoint::Hid(hid)) => {
-            aura_hid::write_argb_effect(hid, root, headers, effect.aura_id(), rgb)
+            let id = effect.aura_id().ok_or_else(|| missing("Aura"))?;
+            aura_hid::write_argb_effect(hid, root, headers, id, rgb)
         }
         (Device::AuraBoard { locations, .. }, Endpoint::Hid(hid)) => {
-            aura_hid::write_onboard_effect(hid, root, locations, effect.aura_id(), rgb)
+            let id = effect.aura_id().ok_or_else(|| missing("Aura"))?;
+            aura_hid::write_onboard_effect(hid, root, locations, id, rgb)
         }
         (Device::ScopeKeyboard { .. }, Endpoint::Hid(hid)) => {
-            scope_keyboard::write_static(hid, root, rgb)
+            let mut colors = vec![rgb];
+            colors.extend(options.colors.as_slice());
+            let lighting = scope_keyboard::Lighting {
+                mode: effect
+                    .keyboard_mode()
+                    .ok_or_else(|| missing("the keyboard"))?,
+                colors: &colors,
+                random: options.random,
+                speed: options.speed,
+                direction: options.direction,
+                brightness,
+            };
+            scope_keyboard::write(hid, root, &lighting)
         }
         (
             Device::Ene {
@@ -207,9 +223,7 @@ pub fn apply(
                 firmware,
                 led_count: *led_count,
             };
-            let mode = effect
-                .ene_mode()
-                .ok_or_else(|| invalid(format!("ENE has no {effect} effect")))?;
+            let mode = effect.ene_mode().ok_or_else(|| missing("ENE"))?;
             ene_smbus::write_effect(*bus, *address, mode, rgb, Some(expected)).map(|_| ())
         }
         (
@@ -219,9 +233,7 @@ pub fn apply(
             },
             Endpoint::Screen,
         ) => {
-            let mode = effect
-                .screen_mode()
-                .ok_or_else(|| invalid(format!("the screen has no {effect} effect")))?;
+            let mode = effect.screen_mode().ok_or_else(|| missing("the screen"))?;
             lianli_ipc::set_effect_brightness(daemon_socket, usb_id, mode, rgb, brightness)
         }
         _ => Err(invalid("resolved backend mismatch")),

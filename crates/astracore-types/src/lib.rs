@@ -1,12 +1,56 @@
 #![forbid(unsafe_code)]
-use serde::Serialize;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf, str::FromStr};
 
 pub mod capability;
 pub use capability::{AccessStatus, Capability, DetectionStatus, SupportStatus};
 
 /// An RGB triple in red, green, blue order. Backends convert to their own wire order.
 pub type Rgb = [u8; 3];
+
+/// Where a moving lighting effect goes. Backends convert to their own codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for Direction {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|direction| direction.as_str() == value)
+            .ok_or_else(|| {
+                format!(
+                    "unknown direction {value:?}; known: {}",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
+    }
+}
 
 /// A USB vendor/product pair. Sysfs exposes these as hexadecimal strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +180,15 @@ pub fn merge_warnings(
 
 #[cfg(test)]
 mod tests {
-    use super::UsbId;
+    use super::{Direction, UsbId};
+
+    #[test]
+    fn directions_have_one_spelling() {
+        for direction in Direction::ALL {
+            assert_eq!(direction.as_str().parse(), Ok(direction));
+        }
+        assert!("sideways".parse::<Direction>().is_err());
+    }
 
     #[test]
     fn usb_id_matches_sysfs_spellings() {

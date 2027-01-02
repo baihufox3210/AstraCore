@@ -72,7 +72,7 @@ pub const DEFAULT_GROUP: &str = "astracore";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lighting::Effect;
+    use crate::lighting::{Effect, EffectOptions};
     use std::fs;
 
     #[test]
@@ -102,6 +102,7 @@ mod tests {
             brightness: 100,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
         };
         let mut state = State::default();
         state.bind_lighting_config(old.into(), Some(1000));

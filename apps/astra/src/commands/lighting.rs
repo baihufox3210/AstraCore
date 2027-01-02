@@ -4,7 +4,7 @@ use crate::{
     output::CliResult,
 };
 use astracore_core::{
-    lighting::{self, Config, Request, Store, hex},
+    lighting::{self, Config, EffectOptions, Request, Store, hex},
     service::{DEFAULT_SOCKET, LightingState, ipc},
 };
 use astracore_types::Rgb;
@@ -16,6 +16,12 @@ impl LightArgs {
             brightness: self.brightness,
             calibrated: !self.uncalibrated,
             effect: self.effect,
+            options: EffectOptions {
+                speed: self.speed,
+                direction: self.direction,
+                colors: self.colors.unwrap_or_default(),
+                random: self.random,
+            },
         }
     }
 
@@ -26,9 +32,10 @@ impl LightArgs {
 
 pub fn print_planned(alias: &str, args: &LightArgs, output: Rgb) {
     println!(
-        "{alias}: requested {} {} -> output {} (brightness {}%)",
+        "{alias}: requested {} {}{} -> output {} (brightness {}%)",
         args.effect,
         hex(args.color),
+        args.state().options,
         hex(output),
         args.brightness
     );
@@ -286,6 +293,10 @@ mod tests {
                 brightness: 100,
                 uncalibrated: false,
                 effect: lighting::Effect::Static,
+                speed: None,
+                direction: None,
+                colors: None,
+                random: false,
             },
             execute: false,
             direct: false,

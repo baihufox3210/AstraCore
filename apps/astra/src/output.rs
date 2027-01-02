@@ -50,10 +50,10 @@ pub mod parse {
     use super::*;
 
     /// Any whitelisted name with a `FromStr` implementation, e.g. a profile mode.
-    pub fn from_str<T: std::str::FromStr<Err = std::io::Error>>(value: &str) -> Result<T, String> {
-        value
-            .parse()
-            .map_err(|error: std::io::Error| error.to_string())
+    pub fn from_str<T: std::str::FromStr<Err: std::fmt::Display>>(
+        value: &str,
+    ) -> Result<T, String> {
+        value.parse().map_err(|error: T::Err| error.to_string())
     }
 
     pub fn lighting_mode(value: &str) -> Result<astracore_core::service::LightingMode, String> {

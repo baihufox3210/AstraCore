@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     deadline::{self, Deadline},
-    util::invalid_data as invalid,
+    util::{brightness_step, invalid_data as invalid},
 };
 use astracore_types::Rgb;
 
@@ -112,7 +112,7 @@ pub const MODES: [&str; 5] = ["Static", "Breathing", "RainbowMorph", "Rainbow", 
 /// direction are left to the daemon's defaults.
 fn effect_request(device_id: &str, mode: &str, rgb: Rgb, colors: u64, percent: u8) -> Value {
     let brightness = if colors == 0 {
-        (u16::from(percent) * 4).div_ceil(100)
+        brightness_step(percent)
     } else {
         4
     };
