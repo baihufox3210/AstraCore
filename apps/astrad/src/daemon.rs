@@ -28,6 +28,9 @@ pub struct Daemon {
     pub(crate) state: Mutex<State>,
     pub(crate) restore: Mutex<Vec<RestoreEntry>>,
     pub fans: Mutex<Vec<FanStatus>>,
+    /// Outputs that could not be handed back to firmware. The fan loop retries them every
+    /// interval; the value tells whether the output is held at full speed meanwhile.
+    pub(crate) unreleased: Mutex<BTreeMap<u8, bool>>,
     /// Error of the last write per lighting alias.
     pub(crate) lighting_errors: Mutex<BTreeMap<String, String>>,
     /// Cached readiness per lighting alias, so polling does not rescan devices.
@@ -86,7 +89,9 @@ pub(crate) fn read_config(path: &Path, owner: Option<u32>) -> io::Result<Config>
     }
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Without O_NONBLOCK, opening a FIFO would wait forever for a writer, before the
+        // file type can be checked. It has no effect on regular files.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || owner.is_some_and(|uid| metadata.uid() != uid) {
@@ -126,6 +131,7 @@ impl Daemon {
             state: Mutex::new(state),
             restore: Mutex::new(Vec::new()),
             fans: Mutex::new(Vec::new()),
+            unreleased: Mutex::new(BTreeMap::new()),
             lighting_errors: Mutex::new(BTreeMap::new()),
             availability: Mutex::new(BTreeMap::new()),
             config,
@@ -157,5 +163,27 @@ impl Daemon {
     /// The fan loop polls this; a new generation means the selection changed.
     pub fn fan_plan(&self) -> (u64, FanPlan) {
         lock(&self.fan_plan).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        let path = std::env::temp_dir().join(format!("astracore-fifo-{}", std::process::id()));
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = mpsc::channel();
+        let fifo = path.clone();
+        thread::spawn(move || sender.send(read_config(&fifo, None).map(|_| ())));
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+        fs::remove_file(&path).unwrap();
+        let error = result.expect("read_config must not block").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

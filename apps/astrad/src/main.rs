@@ -15,6 +15,7 @@ use astracore_core::{
 };
 use clap::Parser;
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -48,28 +49,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> io::Result<()> {
+    if args.release_fans {
+        return release_fans(&args.config);
+    }
     let config = ServiceConfig::load(&args.config)?;
     // First start after the rename from asusio: carry the recorded state over.
     if config.state_file == Path::new(DEFAULT_STATE)
         && carry_over(Path::new(LEGACY_STATE), &config.state_file)?
     {
         eprintln!("state: carried over from {LEGACY_STATE}");
-    }
-    if args.release_fans {
-        // Every output astrad may have been driving: the configuration's, the saved presets'
-        // and every one it ever took over (its firmware mode was recorded first), each
-        // restored to the mode recorded for it, so a crash never leaves a fan at a manual
-        // duty. Outputs that were never touched are left alone.
-        let mut channels = config.fan_channels();
-        let mut recorded = std::collections::BTreeMap::new();
-        if let Ok(state) = State::load(&config.state_file) {
-            channels.extend(state.user_fan_presets.values().flatten().map(|c| c.channel));
-            channels.extend(state.firmware_enable.keys());
-            recorded = state.firmware_enable;
-        }
-        channels.sort_unstable();
-        channels.dedup();
-        return fans::release_all(&channels, &recorded);
     }
     // A panic in any thread must end the process so ExecStopPost releases the fans.
     let default_hook = std::panic::take_hook();
@@ -110,4 +98,29 @@ fn run(args: Args) -> io::Result<()> {
     }
     eprintln!("astrad stopped");
     served
+}
+
+/// Hand back every output astrad may have been driving: the configuration's, the saved
+/// presets' and every one it ever took over (its firmware mode was recorded first), each
+/// restored to the mode recorded for it, so a crash never leaves a fan at a manual duty.
+/// Outputs that were never touched are left alone. A broken configuration must not prevent
+/// this, so whatever can still be read from it is used.
+fn release_fans(path: &Path) -> io::Result<()> {
+    let config = ServiceConfig::load(path).unwrap_or_else(|error| {
+        eprintln!("astrad: {error}; releasing the fans without a valid configuration");
+        ServiceConfig::salvage(path)
+    });
+    let mut channels = config.fan_channels();
+    let mut recorded = BTreeMap::new();
+    match State::load(&config.state_file) {
+        Ok(state) => {
+            channels.extend(state.user_fan_presets.values().flatten().map(|c| c.channel));
+            channels.extend(state.firmware_enable.keys());
+            recorded = state.firmware_enable;
+        }
+        Err(error) => eprintln!("astrad: cannot read the recorded fan modes: {error}"),
+    }
+    channels.sort_unstable();
+    channels.dedup();
+    fans::release_all(&channels, &recorded)
 }

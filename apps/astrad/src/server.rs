@@ -1,6 +1,9 @@
 //! Unix socket server. The socket mode is the first access gate; the policy is
 //! checked again per request using the kernel-reported peer credentials.
-use crate::{daemon::Daemon, signals};
+use crate::{
+    daemon::{Daemon, lock},
+    signals,
+};
 use astracore_core::{
     lighting::Request as LightingRequest,
     service::{
@@ -8,9 +11,11 @@ use astracore_core::{
         ipc::{self, Request, Response},
     },
 };
-use astracore_policy::Caller;
+use astracore_policy::{Caller, Operation};
 use std::{
+    collections::BTreeMap,
     fs, io,
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -19,10 +24,100 @@ use std::{
         },
     },
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Connections served at once, in total and per user. Every one holds a file descriptor,
+/// and the fan loop needs descriptors too, so clients must never be able to use them up.
+const MAX_CONNECTIONS: usize = 64;
+const MAX_PER_USER: usize = 16;
+/// Users the policy denies only get far enough to be told so.
+const MAX_PER_DENIED_USER: usize = 2;
+/// Time a client has to send its whole request, and then to take the whole response.
+const TRANSFER_TIME: Duration = Duration::from_secs(5);
+/// Pause after a failed accept, e.g. when descriptors have run out.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// Open connections per user.
+#[derive(Default)]
+struct Connections(Mutex<BTreeMap<u32, usize>>);
+
+/// One counted connection; dropping it frees the place.
+struct Slot {
+    connections: Arc<Connections>,
+    uid: u32,
+}
+
+impl Connections {
+    fn acquire(self: &Arc<Self>, uid: u32, limit: usize) -> Option<Slot> {
+        let mut open = lock(&self.0);
+        let total: usize = open.values().sum();
+        let own = open.get(&uid).copied().unwrap_or(0);
+        if total >= MAX_CONNECTIONS || own >= limit {
+            return None;
+        }
+        open.insert(uid, own + 1);
+        Some(Slot {
+            connections: self.clone(),
+            uid,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = lock(&self.connections.0);
+        if let Some(count) = open.get_mut(&self.uid) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
+}
+
+/// A stream with a deadline for the whole transfer. A plain socket timeout applies to each
+/// read or write, so a client sending single bytes could stay connected indefinitely.
+struct Deadline<'a> {
+    stream: &'a UnixStream,
+    at: Instant,
+}
+
+impl<'a> Deadline<'a> {
+    fn new(stream: &'a UnixStream, time: Duration) -> Self {
+        Self {
+            stream,
+            at: Instant::now() + time,
+        }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.at
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "client is too slow"))
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 /// Access the socket: everyone (per-request policy decides) when active sessions are
 /// allowed; otherwise root plus the client group, or the daemon user only.
@@ -188,16 +283,12 @@ fn dispatch(daemon: &Arc<Daemon>, caller: &Caller, request: Request) -> Response
     }
 }
 
-fn handle(daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let caller = peer(&stream)?;
-    let response = match ipc::read_request(&stream) {
+fn handle(daemon: &Arc<Daemon>, stream: &UnixStream, caller: &Caller) -> io::Result<()> {
+    let response = match ipc::read_request(Deadline::new(stream, TRANSFER_TIME)) {
         Err(error) => Response::Error {
             message: format!("invalid request: {error}"),
         },
-        Ok(request) => match daemon.policy.authorize(&caller, request.operation()) {
+        Ok(request) => match daemon.policy.authorize(caller, request.operation()) {
             Err(denied) => {
                 eprintln!("denied: {denied}");
                 Response::Error {
@@ -208,11 +299,44 @@ fn handle(daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
                 if request.operation().writes_hardware() {
                     eprintln!("uid {}: {request:?}", caller.uid);
                 }
-                dispatch(daemon, &caller, request)
+                dispatch(daemon, caller, request)
             }
         },
     };
-    ipc::write_response(&stream, &response)
+    ipc::write_response(Deadline::new(stream, TRANSFER_TIME), &response)
+}
+
+/// Count the connection against its user, then serve it in its own thread. The user is
+/// known from the kernel before anything is read from the client.
+fn admit(
+    daemon: &Arc<Daemon>,
+    connections: &Arc<Connections>,
+    stream: UnixStream,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let caller = peer(&stream)?;
+    let allowed = daemon.policy.authorize(&caller, Operation::ReadStatus);
+    let limit = if allowed.is_ok() {
+        MAX_PER_USER
+    } else {
+        MAX_PER_DENIED_USER
+    };
+    let Some(slot) = connections.acquire(caller.uid, limit) else {
+        // Short enough for the socket buffer, so this cannot hold up other clients.
+        let busy = Response::Error {
+            message: "too many open connections; try again".to_owned(),
+        };
+        return ipc::write_response(Deadline::new(&stream, Duration::from_millis(100)), &busy);
+    };
+    let daemon = daemon.clone();
+    // Unlike thread::spawn, a failure to start the thread is an error, not a panic.
+    thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        if let Err(error) = handle(&daemon, &stream, &caller) {
+            eprintln!("client error: {error}");
+        }
+    })?;
+    Ok(())
 }
 
 pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
@@ -220,23 +344,74 @@ pub fn serve(daemon: &Arc<Daemon>) -> io::Result<()> {
     let listener = bind(path, daemon.client_gid, daemon.config.allow_active_sessions)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {}", path.display());
+    let connections = Arc::new(Connections::default());
+    let mut failing = false;
     while !signals::stopping() {
         match listener.accept() {
             Ok((stream, _)) => {
-                let daemon = daemon.clone();
-                thread::spawn(move || {
-                    if let Err(error) = handle(&daemon, stream) {
-                        eprintln!("client error: {error}");
-                    }
-                });
+                failing = false;
+                // Not logged: a client over its limit could otherwise flood the journal.
+                let _ = admit(daemon, &connections, stream);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => eprintln!("accept failed: {error}"),
+            Err(error) => {
+                if !failing {
+                    eprintln!("accept failed, retrying: {error}");
+                    failing = true;
+                }
+                signals::sleep(ACCEPT_RETRY);
+            }
         }
     }
     let _ = fs::remove_file(path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_are_limited_per_user_and_in_total() {
+        let connections = Arc::new(Connections::default());
+        let mut slots: Vec<_> = (0..MAX_PER_USER)
+            .map(|_| connections.acquire(1000, MAX_PER_USER).unwrap())
+            .collect();
+        assert!(connections.acquire(1000, MAX_PER_USER).is_none());
+        let other = connections.acquire(1001, MAX_PER_DENIED_USER);
+        assert!(other.is_some(), "another user is not affected");
+        drop(other);
+        slots.pop();
+        slots.push(connections.acquire(1000, MAX_PER_USER).expect("freed"));
+
+        for uid in 2000.. {
+            match connections.acquire(uid, MAX_PER_USER) {
+                Some(slot) => slots.push(slot),
+                None => break,
+            }
+        }
+        assert_eq!(slots.len(), MAX_CONNECTIONS);
+        slots.clear();
+        assert!(lock(&connections.0).is_empty());
+    }
+
+    #[test]
+    fn a_trickling_client_runs_into_the_deadline() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let sender = thread::spawn(move || {
+            // Each byte arrives well within the time; the request never ends.
+            while (&client).write_all(b" ").is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let result = ipc::read_request(Deadline::new(&server, Duration::from_millis(200)));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(server);
+        sender.join().unwrap();
+    }
 }

@@ -85,7 +85,7 @@ impl ProbeIo for SysfsIo<'_> {
     }
 
     fn restore(&mut self, pwm: u8) -> io::Result<()> {
-        self.daemon.release_channel(pwm)
+        self.daemon.hand_back(pwm)
     }
 
     fn cpu_celsius(&mut self) -> Option<f64> {
@@ -157,6 +157,14 @@ impl Daemon {
     /// Hand one output back to the firmware mode that was recorded for it.
     pub(crate) fn release_channel(&self, pwm: u8) -> io::Result<()> {
         HwmonPwm::with_firmware_enable(pwm, self.firmware_enable(pwm))?.release()
+    }
+
+    /// As [`release_channel`](Self::release_channel), leaving a failure to the fan loop,
+    /// which retries it until it succeeds.
+    pub(crate) fn hand_back(&self, pwm: u8) -> io::Result<()> {
+        self.release_channel(pwm).inspect_err(|_| {
+            lock(&self.unreleased).entry(pwm).or_insert(false);
+        })
     }
 
     /// Confirm (or, with `None`, unconfirm) what is connected to an output. The board
@@ -321,7 +329,7 @@ impl Daemon {
             .collect();
         let recorded: Vec<u8> = lock(&self.state).firmware_enable.keys().copied().collect();
         for pwm in recorded.into_iter().filter(|pwm| !driven.contains(pwm)) {
-            match self.release_channel(pwm) {
+            match self.hand_back(pwm) {
                 Ok(()) => result.released.push(pwm),
                 Err(error) => {
                     eprintln!("fans: pwm{pwm} could not be released: {error}");

@@ -554,6 +554,11 @@ stop, or a crash returns the channel to firmware control: `ExecStopPost` runs
 `astrad --release-fans`, and panics abort the process. A released curve stays
 off until the daemon restarts. Restart the service after editing the file.
 
+A channel that cannot be handed back is held at 100% if possible, and the release is
+retried every interval until it succeeds; `astra daemon status` shows the reason. A broken
+`astrad.json` stops the service from starting, but not `--release-fans`: it uses what it
+can still read from the file, or else the default state file.
+
 **Access control.** Each request is checked by `astracore-policy` against
 `SO_PEERCRED` credentials. Root, the daemon's user, members of `client_group`, and
 users with an active local logind session (like udev `uaccess`) are allowed. On
@@ -565,7 +570,9 @@ newline-delimited JSON with one request per connection. Methods: `status`,
 `get_profiles`, `set_profile`, `telemetry`, `get_fans`, `set_fan_preset`, `delete_fan_preset`,
 `detect_fans`, `set_fan_role` and `reset_fans`.
 Setting a profile (`set_profile` with `execute`) is a hardware write and is
-authorized like lighting writes.
+authorized like lighting writes. At most 64 connections are served at once, 16 per user
+(2 for users who are not allowed); a request must arrive, and its response be read, within
+5 seconds each.
 
 ### Saving fan curves without authentication
 

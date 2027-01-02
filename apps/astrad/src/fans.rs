@@ -1,6 +1,10 @@
 //! Fan-curve loop. Any error hands the channel back to firmware control, and an
-//! independent over-temperature guard does the same whatever the curves say.
-use crate::{daemon::Daemon, signals};
+//! independent over-temperature guard does the same whatever the curves say. A channel that
+//! cannot be handed back is held at full speed and retried every interval.
+use crate::{
+    daemon::{Daemon, lock},
+    signals,
+};
 use astracore_backends::fan_hwmon;
 use astracore_core::{
     fan_curve::{
@@ -10,9 +14,14 @@ use astracore_core::{
     service::ipc::{FanState, FanStatus},
     telemetry,
 };
-use std::{io, sync::atomic::Ordering, time::Duration};
+use astracore_discovery::sysfs;
+use std::{collections::BTreeMap, io, path::Path, sync::atomic::Ordering, time::Duration};
 
 type Controller = CurveController<HwmonTemperature, HwmonPwm>;
+
+/// Attempts of `--release-fans`, which has no loop to retry later.
+const RELEASE_ATTEMPTS: u32 = 3;
+const RELEASE_RETRY: Duration = Duration::from_millis(500);
 
 /// Take over one output: remember the firmware's mode first, and refuse when it could not
 /// be handed back (an unverified chip whose mode was not seen before).
@@ -20,8 +29,7 @@ fn controller(daemon: &Daemon, curve: &FanCurve) -> io::Result<Controller> {
     daemon.record_firmware_modes(&[curve.channel])?;
     let recorded = daemon.firmware_enable(curve.channel);
     if recorded.is_none() {
-        let name =
-            fan_hwmon::controller_name(std::path::Path::new(astracore_discovery::sysfs::HWMON))?;
+        let name = fan_hwmon::controller_name(Path::new(sysfs::HWMON))?;
         if fan_hwmon::default_firmware_enable(&name).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -39,14 +47,101 @@ fn controller(daemon: &Daemon, curve: &FanCurve) -> io::Result<Controller> {
     )
 }
 
-fn release(controller: &mut Controller, reason: String) -> FanState {
+fn release(daemon: &Daemon, controller: &mut Controller, reason: String) -> FanState {
     let channel = controller.curve().channel;
     let reason = match controller.release() {
-        Ok(()) => reason,
-        Err(error) => format!("{reason}; firmware restore also failed: {error}"),
+        Ok(()) => {
+            eprintln!("fans: pwm{channel} released to firmware: {reason}");
+            reason
+        }
+        Err(error) => {
+            lock(&daemon.unreleased).entry(channel).or_insert(false);
+            let reason = format!("{reason}; firmware restore failed, retrying: {error}");
+            eprintln!("fans: pwm{channel}: {reason}");
+            reason
+        }
     };
-    eprintln!("fans: pwm{channel} released to firmware: {reason}");
     FanState::Released { reason }
+}
+
+/// Run an output that is still under manual control at full speed. One the firmware already
+/// controls is left alone.
+fn hold_full_speed(channel: u8) -> io::Result<()> {
+    let root = Path::new(sysfs::HWMON);
+    if fan_hwmon::current_enable(root, channel)? == 1 {
+        fan_hwmon::set_manual(root, channel, 100)?;
+    }
+    Ok(())
+}
+
+/// Result of retrying one output that could not be handed back.
+#[derive(Debug, PartialEq)]
+enum Retry {
+    Released,
+    /// Still not released; `full_speed` tells whether it is at least held at 100%.
+    Failed {
+        full_speed: bool,
+        error: String,
+    },
+}
+
+fn retry(
+    channel: u8,
+    release: &mut impl FnMut(u8) -> io::Result<()>,
+    full_speed: &mut impl FnMut(u8) -> io::Result<()>,
+) -> Retry {
+    match release(channel) {
+        Ok(()) => Retry::Released,
+        Err(error) => Retry::Failed {
+            full_speed: full_speed(channel).is_ok(),
+            error: error.to_string(),
+        },
+    }
+}
+
+/// Retry every output that could not be handed back. One that a curve drives again is no
+/// longer waiting for its release.
+fn retry_unreleased(daemon: &Daemon, controllers: &[Option<Controller>]) {
+    let waiting: BTreeMap<u8, bool> = {
+        let mut unreleased = lock(&daemon.unreleased);
+        for controller in controllers.iter().flatten() {
+            unreleased.remove(&controller.curve().channel);
+        }
+        unreleased.clone()
+    };
+    for (channel, was_full) in waiting {
+        let outcome = retry(
+            channel,
+            &mut |channel| daemon.release_channel(channel),
+            &mut hold_full_speed,
+        );
+        let reason = match outcome {
+            Retry::Released => {
+                lock(&daemon.unreleased).remove(&channel);
+                eprintln!("fans: pwm{channel} released to firmware after a retry");
+                "returned to firmware control after a retry".to_owned()
+            }
+            Retry::Failed { full_speed, error } => {
+                lock(&daemon.unreleased).insert(channel, full_speed);
+                let held = if full_speed {
+                    "held at full speed"
+                } else {
+                    "its speed could not be raised either"
+                };
+                // Once per change, not on every interval.
+                if full_speed != was_full {
+                    eprintln!("fans: pwm{channel} still not released ({held}): {error}");
+                }
+                format!("firmware restore failed, retrying; {held}: {error}")
+            }
+        };
+        if let Some(status) = lock(&daemon.fans)
+            .iter_mut()
+            .find(|status| status.channel == channel)
+        {
+            status.state = FanState::Released { reason };
+        }
+    }
 }
 
 fn sensor_name(curve: &FanCurve) -> String {
@@ -100,9 +195,9 @@ fn publish_released(daemon: &Daemon, curves: &[FanCurve], reason: &str) {
 }
 
 /// Hand every running controller back to firmware.
-fn stop(controllers: &mut [Option<Controller>], reason: &str) {
+fn stop(daemon: &Daemon, controllers: &mut [Option<Controller>], reason: &str) {
     for controller in controllers.iter_mut().flatten() {
-        release(controller, reason.to_owned());
+        release(daemon, controller, reason.to_owned());
     }
 }
 
@@ -125,12 +220,16 @@ pub fn run(daemon: &Daemon) {
         // say so, and wait. Curves restart from scratch afterwards.
         if daemon.probing.load(Ordering::SeqCst) {
             if !paused {
-                stop(&mut controllers, "fan detection");
+                stop(daemon, &mut controllers, "fan detection");
                 controllers = Vec::new();
                 publish_released(daemon, &curves, "fan detection is running");
                 paused = true;
             }
-            daemon.loop_paused.store(true, Ordering::SeqCst);
+            retry_unreleased(daemon, &controllers);
+            // Detection must not start while an output still waits for its release.
+            if lock(&daemon.unreleased).is_empty() {
+                daemon.loop_paused.store(true, Ordering::SeqCst);
+            }
             if !signals::sleep(interval) {
                 break;
             }
@@ -147,7 +246,7 @@ pub fn run(daemon: &Daemon) {
         }
         let (current, plan) = daemon.fan_plan();
         if current != generation {
-            stop(&mut controllers, "fan preset changed");
+            stop(daemon, &mut controllers, "fan preset changed");
             generation = current;
             curves = plan.curves;
             if guard.held() {
@@ -161,7 +260,7 @@ pub fn run(daemon: &Daemon) {
             match guard.update(telemetry::tctl().ok()) {
                 GuardAction::Release => {
                     eprintln!("fans: thermal protection, curves released to firmware");
-                    stop(&mut controllers, "thermal protection");
+                    stop(daemon, &mut controllers, "thermal protection");
                     controllers = Vec::new();
                     publish_released(daemon, &curves, &thermal_reason);
                 }
@@ -181,31 +280,70 @@ pub fn run(daemon: &Daemon) {
                     percent: tick.percent,
                 },
                 Err(error) => {
-                    let state = release(controller, error.to_string());
+                    let state = release(daemon, controller, error.to_string());
                     *slot = None;
                     state
                 }
             };
             daemon.fans.lock().unwrap_or_else(|p| p.into_inner())[index].state = state;
         }
+        retry_unreleased(daemon, &controllers);
         if !signals::sleep(interval) {
             break;
         }
     }
-    stop(&mut controllers, "daemon stopping");
+    stop(daemon, &mut controllers, "daemon stopping");
+    retry_unreleased(daemon, &[]);
+}
+
+/// Release one output, trying a few times. When that fails and astrad had taken it over
+/// (`taken_over`), leave it at full speed rather than at its last duty.
+fn release_with_retry(
+    channel: u8,
+    taken_over: bool,
+    release: &mut impl FnMut(u8) -> io::Result<()>,
+    full_speed: &mut impl FnMut(u8) -> io::Result<()>,
+    wait: &mut impl FnMut(),
+) -> io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match release(channel) {
+            Ok(()) => return Ok(()),
+            // Trying again cannot help: no known firmware mode, or no such output. One that
+            // was taken over did exist, so it may only be unreadable for a moment.
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    || (error.kind() == io::ErrorKind::NotFound && !taken_over) =>
+            {
+                return Err(error);
+            }
+            Err(_) if attempt < RELEASE_ATTEMPTS => {
+                attempt += 1;
+                wait();
+            }
+            Err(error) => {
+                let held = taken_over && full_speed(channel).is_ok();
+                let note = if held { "; held at full speed" } else { "" };
+                return Err(io::Error::new(error.kind(), format!("{error}{note}")));
+            }
+        }
+    }
 }
 
 /// Release every channel any curve may have driven, each to the firmware mode recorded
 /// for it; used after the daemon exits for any reason. A channel the machine no longer has
 /// (the state file moved to other hardware) is skipped, not an error.
-pub fn release_all(
-    channels: &[u8],
-    recorded: &std::collections::BTreeMap<u8, u8>,
-) -> io::Result<()> {
+pub fn release_all(channels: &[u8], recorded: &BTreeMap<u8, u8>) -> io::Result<()> {
     let mut failures = Vec::new();
     for &channel in channels {
-        let result = HwmonPwm::with_firmware_enable(channel, recorded.get(&channel).copied())
-            .and_then(|mut pwm| pwm.release());
+        let mode = recorded.get(&channel).copied();
+        let result = release_with_retry(
+            channel,
+            mode.is_some(),
+            &mut |channel| HwmonPwm::with_firmware_enable(channel, mode)?.release(),
+            &mut hold_full_speed,
+            &mut || std::thread::sleep(RELEASE_RETRY),
+        );
         match result {
             Ok(()) => eprintln!("fans: pwm{channel} returned to firmware control"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -218,5 +356,91 @@ pub fn release_all(
         Ok(())
     } else {
         Err(io::Error::other(failures.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure() -> io::Result<()> {
+        Err(io::Error::other("write failed"))
+    }
+
+    #[test]
+    fn a_failed_release_is_held_at_full_speed_until_it_succeeds() {
+        let mut raised = Vec::new();
+        let outcome = retry(2, &mut |_| failure(), &mut |channel| {
+            raised.push(channel);
+            Ok(())
+        });
+        assert!(matches!(
+            outcome,
+            Retry::Failed {
+                full_speed: true,
+                ..
+            }
+        ));
+        assert_eq!(raised, [2]);
+        let outcome = retry(2, &mut |_| failure(), &mut |_| failure());
+        assert!(matches!(
+            outcome,
+            Retry::Failed {
+                full_speed: false,
+                ..
+            }
+        ));
+        let outcome = retry(2, &mut |_| Ok(()), &mut |_| panic!("already released"));
+        assert_eq!(outcome, Retry::Released);
+    }
+
+    #[test]
+    fn the_stop_hook_retries_then_falls_back_to_full_speed() {
+        // Succeeds on the last attempt.
+        let (mut calls, mut waits) = (0, 0);
+        release_with_retry(
+            2,
+            true,
+            &mut |_| {
+                calls += 1;
+                if calls < RELEASE_ATTEMPTS {
+                    failure()
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| panic!("not needed"),
+            &mut || waits += 1,
+        )
+        .unwrap();
+        assert_eq!((calls, waits), (RELEASE_ATTEMPTS, RELEASE_ATTEMPTS - 1));
+
+        // Never succeeds: only an output astrad had taken over is raised.
+        for (taken_over, expected) in [(true, 1), (false, 0)] {
+            let mut raised = 0;
+            let result = release_with_retry(
+                2,
+                taken_over,
+                &mut |_| failure(),
+                &mut |_| {
+                    raised += 1;
+                    Ok(())
+                },
+                &mut || {},
+            );
+            assert!(result.is_err());
+            assert_eq!(raised, expected);
+        }
+
+        // A missing output is reported at once.
+        let error = release_with_retry(
+            9,
+            false,
+            &mut |_| Err(io::ErrorKind::NotFound.into()),
+            &mut |_| panic!("no such output"),
+            &mut || panic!("no retry"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }
