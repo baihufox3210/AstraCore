@@ -160,6 +160,19 @@ impl Daemon {
         }
     }
 
+    /// Change the recorded state only if it can be saved: on an error neither the file nor
+    /// the daemon's own copy has changed.
+    pub(crate) fn update_state(&self, change: impl FnOnce(&mut State)) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        let mut next = state.clone();
+        change(&mut next);
+        if next != *state {
+            next.save(&self.config.state_file)?;
+            *state = next;
+        }
+        Ok(())
+    }
+
     /// The fan loop polls this; a new generation means the selection changed.
     pub fn fan_plan(&self) -> (u64, FanPlan) {
         lock(&self.fan_plan).clone()
@@ -167,8 +180,72 @@ impl Daemon {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// Removed with everything in it at the end of a test.
+    pub(crate) struct Directory(pub PathBuf);
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A daemon with an empty state in its own directory. It reads this machine's sysfs, so
+    /// tests must not let it write hardware.
+    pub(crate) fn daemon(name: &str) -> (Daemon, Directory) {
+        let path = std::env::temp_dir().join(format!("astracore-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let config = ServiceConfig {
+            state_file: path.join("state.json"),
+            client_group: None,
+            ..ServiceConfig::default()
+        };
+        let daemon = Daemon::new(config, Sampler::without_board_profile()).unwrap();
+        (daemon, Directory(path))
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_kept() {
+        let (daemon, directory) = daemon("unsaved");
+        let preset = |state: &mut State| {
+            state.user_fan_presets.insert("quiet".into(), Vec::new());
+        };
+        // `schema_version` is only filled in when saving.
+        let same = |path: &Path| {
+            let (saved, state) = (State::load(path).unwrap(), lock(&daemon.state));
+            saved.user_fan_presets == state.user_fan_presets
+                && saved.firmware_enable == state.firmware_enable
+        };
+        daemon.update_state(preset).unwrap();
+        let file = &daemon.config.state_file;
+        assert!(same(file));
+
+        // A symlinked state file is refused, even for root.
+        let moved = directory.0.join("moved.json");
+        fs::rename(file, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, file).unwrap();
+        let record = |state: &mut State| {
+            state.firmware_enable.insert(2, 5);
+        };
+        for _ in 0..2 {
+            assert!(
+                daemon.update_state(record).is_err(),
+                "never treated as saved"
+            );
+            assert_eq!(daemon.firmware_enable(2), None);
+        }
+        assert!(daemon.reset_fans(true, true).is_err());
+        assert!(lock(&daemon.state).user_fan_presets.contains_key("quiet"));
+        assert!(same(&moved));
+
+        fs::remove_file(file).unwrap();
+        daemon.update_state(record).unwrap();
+        assert_eq!(daemon.firmware_enable(2), Some(5));
+        assert!(same(file));
+    }
     use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
 
     #[test]

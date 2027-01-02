@@ -212,6 +212,26 @@ pub struct Profile {
     pub fan: FanPlan,
 }
 
+/// The CPU half of a profile, which does not depend on any fan preset.
+pub fn cpu_settings(mode: Mode, custom: Option<&Custom>) -> io::Result<Settings> {
+    let settings = match mode.builtin() {
+        Some((settings, _)) => settings,
+        None => custom
+            .ok_or_else(|| invalid("no custom profile has been defined"))?
+            .settings(),
+    };
+    settings.validate()?;
+    Ok(settings)
+}
+
+/// The fan preset a profile asks for, if any.
+pub fn requested_preset(mode: Mode, custom: Option<&Custom>) -> Option<&str> {
+    match mode.builtin() {
+        Some((_, preset)) => preset,
+        None => custom.and_then(|custom| custom.fan_preset.as_deref()),
+    }
+}
+
 /// Resolve `mode` (with the stored or requested custom settings) against the presets.
 /// Fails for custom without settings, invalid CPU combinations, or a custom fan preset
 /// that does not exist; built-in modes fall back to the default curves instead.
@@ -221,23 +241,19 @@ pub fn resolve(
     presets: &FanPresets,
     default: &[FanCurve],
 ) -> io::Result<Profile> {
-    let (cpu, preset) = match mode.builtin() {
-        Some((cpu, preset)) => (cpu, preset.map(str::to_owned)),
-        None => {
-            let custom = custom.ok_or_else(|| invalid("no custom profile has been defined"))?;
-            if let Some(name) = &custom.fan_preset {
-                validate_preset_name(name)?;
-                if !presets.contains_key(name) {
-                    return Err(invalid(format!(
-                        "fan preset {name:?} is not defined in the daemon configuration"
-                    )));
-                }
-            }
-            (custom.settings(), custom.fan_preset.clone())
+    let cpu = cpu_settings(mode, custom)?;
+    let preset = requested_preset(mode, custom);
+    if mode == Mode::Custom
+        && let Some(name) = preset
+    {
+        validate_preset_name(name)?;
+        if !presets.contains_key(name) {
+            return Err(invalid(format!(
+                "fan preset {name:?} is not defined in the daemon configuration"
+            )));
         }
-    };
-    cpu.validate()?;
-    let mut fan = FanPlan::resolve(preset.as_deref(), presets, default);
+    }
+    let mut fan = FanPlan::resolve(preset, presets, default);
     // A built-in mode without a saved preset is the normal case (its fans stay under
     // firmware control), not something to warn about.
     if mode.builtin().is_some() && fan.preset.is_none() {

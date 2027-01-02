@@ -130,24 +130,24 @@ impl Daemon {
     /// be restored exactly. An output that is already under manual control has no mode to
     /// remember and is left unrecorded.
     pub(crate) fn record_firmware_modes(&self, pwms: &[u8]) -> io::Result<()> {
-        let mut state = lock(&self.state);
-        let mut changed = false;
+        let mut modes = Vec::new();
         for &pwm in pwms {
-            if state.firmware_enable.contains_key(&pwm) {
+            if self.firmware_enable(pwm).is_some() {
                 continue;
             }
             let mode = fan_hwmon::current_enable(hwmon_root(), pwm)?;
             if mode != 1 {
-                state.firmware_enable.insert(pwm, mode);
-                changed = true;
+                modes.push((pwm, mode));
             }
         }
-        if changed && let Some(error) = self.save(&state) {
-            return Err(io::Error::other(format!(
-                "cannot save the firmware fan modes: {error}"
-            )));
-        }
-        Ok(())
+        // Not kept in memory when saving fails, or the next attempt would take the output
+        // over although its mode is not on disk for `--release-fans`.
+        self.update_state(|state| {
+            for (pwm, mode) in modes {
+                state.firmware_enable.entry(pwm).or_insert(mode);
+            }
+        })
+        .map_err(|error| io::Error::other(format!("cannot save the firmware fan modes: {error}")))
     }
 
     pub(crate) fn firmware_enable(&self, pwm: u8) -> Option<u8> {
@@ -189,15 +189,13 @@ impl Daemon {
         }
         {
             let _serialize = lock(&self.cpu);
-            let mut state = lock(&self.state);
-            match role {
-                Some(role) => state.fan_roles.insert(pwm, role),
-                None => state.fan_roles.remove(&pwm),
-            };
-            if let Some(error) = self.save(&state) {
-                return Err(io::Error::other(format!("cannot save the role: {error}")));
-            }
-            drop(state);
+            self.update_state(|state| {
+                match role {
+                    Some(role) => state.fan_roles.insert(pwm, role),
+                    None => state.fan_roles.remove(&pwm),
+                };
+            })
+            .map_err(|error| io::Error::other(format!("cannot save the role: {error}")))?;
             // A curve on an output that is no longer a fan stops within one interval.
             self.refresh_fan_plan();
         }
@@ -294,8 +292,7 @@ impl Daemon {
         if !execute {
             return Ok(result);
         }
-        {
-            let mut state = lock(&self.state);
+        self.update_state(|state| {
             state.user_fan_presets.clear();
             if everything {
                 state.fan_map = None;
@@ -313,10 +310,8 @@ impl Daemon {
             {
                 custom.fan_preset = None;
             }
-            if let Some(error) = self.save(&state) {
-                return Err(io::Error::other(format!("cannot save the reset: {error}")));
-            }
-        }
+        })
+        .map_err(|error| io::Error::other(format!("cannot save the reset: {error}")))?;
         self.refresh_fan_plan();
         // Outputs the daemon has taken over and no curve drives any more go back to firmware
         // at once; the fan loop releases the rest within one interval.

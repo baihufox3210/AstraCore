@@ -106,7 +106,7 @@ impl Daemon {
     }
 
     /// Why a saved preset cannot run here, if it cannot.
-    fn preset_problem(
+    pub(crate) fn preset_problem(
         &self,
         name: &str,
         curves: &[FanCurve],

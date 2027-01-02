@@ -80,7 +80,10 @@ fn run(args: Args) -> io::Result<()> {
     daemon.check_config_pumps()?;
     eprintln!("astrad {} started", env!("CARGO_PKG_VERSION"));
     // Before the fan loop starts, so it begins with the recorded profile's curves.
-    daemon.restore_profile_at_startup();
+    let profile = daemon.restore_profile_at_startup().map(|rest| {
+        let daemon = daemon.clone();
+        thread::spawn(move || daemon.retry_profile(rest))
+    });
     let restore = daemon.config.restore_lighting.then(|| {
         let daemon = daemon.clone();
         thread::spawn(move || daemon.restore_at_startup())
@@ -93,7 +96,7 @@ fn run(args: Args) -> io::Result<()> {
     });
     let served = server::serve(&daemon);
     signals::request_stop();
-    for handle in [fans, restore].into_iter().flatten() {
+    for handle in [fans, restore, profile].into_iter().flatten() {
         let _ = handle.join();
     }
     eprintln!("astrad stopped");

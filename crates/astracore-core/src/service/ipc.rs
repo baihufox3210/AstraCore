@@ -3,7 +3,7 @@
 pub use crate::board::FanKind;
 pub use crate::fan_map::{FanRole, RoleSource};
 use crate::{
-    cpu_profile::{Custom, FanPlan, Mode, Profile},
+    cpu_profile::{Custom, FanPlan, Mode, Profile, Settings},
     fan_curve::FanCurve,
     fan_map::ProbedChannel,
     lighting::{Availability, Effect, EffectInfo, TargetKind},
@@ -294,11 +294,11 @@ pub struct CpuSummary {
 }
 
 impl CpuSummary {
-    /// Whether the observed state equals `profile`'s CPU settings.
-    pub fn matches(&self, profile: &Profile) -> bool {
-        self.governor.as_deref() == Some(profile.cpu.governor.as_str())
-            && self.epp.as_deref() == Some(profile.cpu.epp.as_str())
-            && self.boost == Some(profile.cpu.boost)
+    /// Whether the observed state equals `settings`.
+    pub fn matches(&self, settings: &Settings) -> bool {
+        self.governor.as_deref() == Some(settings.governor.as_str())
+            && self.epp.as_deref() == Some(settings.epp.as_str())
+            && self.boost == Some(settings.boost)
     }
 }
 
