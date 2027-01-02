@@ -300,7 +300,12 @@ impl FanDetection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectPlanItem {
     pub pwm: u8,
+    /// Duty right now. It is the firmware's own only while the firmware controls the output.
     pub baseline_percent: u8,
+    /// astrad controls it now (a curve, for instance) and hands it back to the firmware
+    /// before testing it. Older daemons report such an output as skipped.
+    #[serde(default)]
+    pub driven_by_astrad: bool,
     pub will_test: bool,
     /// Why it is skipped, when it is.
     pub reason: Option<String>,

@@ -82,7 +82,9 @@ return to firmware. On stop or crash, `--release-fans` releases every output ast
 | `gpus` | NVIDIA GPUs through NVML: temperature, load, memory-controller load, power and limit, graphics/memory clocks, VRAM, P-state, PCIe link, and per fan `percent`, `target_percent`, `rpm` |
 | `gpu_error`, `scheduler`, `board`, `fan`, `errors` | Why GPU data is missing; sched_ext scheduler; matched board; selected fan curves; failed readings |
 
-When several displays poll at once, astrad shares one raw reading for up to 500 ms.
+When several displays poll at once, astrad shares one raw reading for up to 500 ms. GPU fans
+and the maximum GPU clock are read at most every 3 seconds, because the NVIDIA driver takes
+far longer for them than for everything else.
 Sampling is demand-driven. Changing CPU settings or detected wiring invalidates the
 cached reading. Fan control and thermal protection take fresh measurements independently.
 The first `cpu_usage` sample is `null`, as is a sample spanning a CPU hotplug change

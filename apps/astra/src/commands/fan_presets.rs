@@ -261,30 +261,37 @@ pub fn run(socket: &Path, action: PresetAction) -> CliResult {
 
 pub fn detect(socket: &Path, execute: bool, json: bool) -> CliResult {
     let result: FanDetectResult = ipc::call(socket, &Request::DetectFans { execute })?;
+    render_detect(&mut std::io::stdout().lock(), &result, json)
+}
+
+fn render_detect(out: &mut impl std::io::Write, result: &FanDetectResult, json: bool) -> CliResult {
     if json {
-        return print_json(serde_json::to_value(&result)?);
+        return write_json(out, serde_json::to_value(result)?);
     }
     for item in &result.plan {
+        let (pwm, duty) = (item.pwm, item.baseline_percent);
         match (&item.reason, item.will_test) {
-            (None, true) => println!(
-                "  pwm{}: firmware duty {}%, will be raised",
-                item.pwm, item.baseline_percent
-            ),
-            (Some(reason), _) => println!(
-                "  pwm{}: firmware duty {}%, skipped: {reason}",
-                item.pwm, item.baseline_percent
-            ),
+            (None, true) if item.driven_by_astrad => writeln!(
+                out,
+                "  pwm{pwm}: run by astrad at {duty}%, will be returned to firmware, then raised"
+            )?,
+            (None, true) => writeln!(out, "  pwm{pwm}: firmware duty {duty}%, will be raised")?,
+            (Some(reason), _) => writeln!(out, "  pwm{pwm}: duty {duty}%, skipped: {reason}")?,
             (None, false) => {}
         }
     }
     if !result.executed {
-        println!(
+        writeln!(
+            out,
             "Preview only. Detection raises the speed of the listed outputs one at a time for about {} seconds in total, then restores them; add --execute to start it",
             result.estimated_seconds
-        );
+        )?;
         return Ok(());
     }
-    println!("Detection started in astrad; follow it with `astra fans presets`");
+    writeln!(
+        out,
+        "Detection started in astrad; follow it with `astra fans presets`"
+    )?;
     Ok(())
 }
 
@@ -465,5 +472,38 @@ mod tests {
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["persist_error"], "disk full");
         assert!(err.to_string().contains("disk full"));
+    }
+
+    #[test]
+    fn detection_preview_tells_astrad_from_other_programs() {
+        // The first item has the fields of a daemon from before `driven_by_astrad`.
+        let result: FanDetectResult = serde_json::from_value(serde_json::json!({
+            "executed": false, "estimated_seconds": 48,
+            "detection": {"state": "idle", "done": 0, "total": 0},
+            "plan": [
+                {"pwm": 1, "baseline_percent": 64, "will_test": true, "reason": null},
+                {"pwm": 2, "baseline_percent": 41, "will_test": true, "reason": null,
+                 "driven_by_astrad": true},
+                {"pwm": 3, "baseline_percent": 50, "will_test": false,
+                 "reason": "another program controls it manually", "driven_by_astrad": false},
+            ]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        render_detect(&mut out, &result, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "  pwm1: firmware duty 64%, will be raised");
+        assert!(lines[1].starts_with("  pwm2: run by astrad at 41%, will be returned to firmware"));
+        assert_eq!(
+            lines[2],
+            "  pwm3: duty 50%, skipped: another program controls it manually"
+        );
+        assert!(lines[3].contains("about 48 seconds"));
+
+        let mut out = Vec::new();
+        render_detect(&mut out, &result, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["plan"][1]["driven_by_astrad"], true);
     }
 }

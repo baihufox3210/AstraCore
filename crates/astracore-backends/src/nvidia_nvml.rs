@@ -82,6 +82,21 @@ pub struct GpuReading {
     pub fans: Vec<GpuFan>,
 }
 
+impl GpuReading {
+    /// Complete a reading from [`Nvml::read`].
+    pub fn set_slow(&mut self, slow: SlowReading) {
+        self.max_graphics_clock_mhz = slow.max_graphics_clock_mhz;
+        self.fans = slow.fans;
+    }
+}
+
+/// The part of a [`GpuReading`] that the driver answers slowly and that changes slowly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlowReading {
+    pub max_graphics_clock_mhz: Option<u32>,
+    pub fans: Vec<GpuFan>,
+}
+
 type Fn0 = unsafe extern "C" fn() -> Ret;
 type FnCount = unsafe extern "C" fn(*mut c_uint) -> Ret;
 type FnHandle = unsafe extern "C" fn(c_uint, *mut Device) -> Ret;
@@ -203,7 +218,8 @@ impl Nvml {
         Ok(Self { library, api })
     }
 
-    /// Readings for every GPU; an empty list when there is none.
+    /// Readings for every GPU without the values of [`SlowReading`], which
+    /// [`read_slow`](Self::read_slow) takes; an empty list when there is no GPU.
     pub fn read(&self) -> Vec<GpuReading> {
         let mut count: c_uint = 0;
         // SAFETY: count points to a valid c_uint.
@@ -215,12 +231,54 @@ impl Nvml {
             .collect()
     }
 
-    fn read_device(&self, index: u32) -> Option<GpuReading> {
+    fn device(&self, index: u32) -> Option<Device> {
         let mut device: Device = std::ptr::null_mut();
-        // SAFETY: index is below the reported count; device is a valid out pointer.
-        if unsafe { (self.api.handle)(index, &mut device) } != SUCCESS {
-            return None;
+        // SAFETY: device is a valid out pointer; NVML rejects an index without a GPU.
+        (unsafe { (self.api.handle)(index, &mut device) } == SUCCESS).then_some(device)
+    }
+
+    /// The slow readings of GPU `index` (see [`GpuReading::index`]). Each of these queries
+    /// takes the driver milliseconds of CPU time, against microseconds for most others, so
+    /// callers that poll should do this less often.
+    pub fn read_slow(&self, index: u32) -> SlowReading {
+        let Some(device) = self.device(index) else {
+            return SlowReading::default();
+        };
+        let api = &self.api;
+        let arg_of = |function: FnArgU32, argument: c_uint| {
+            let mut value: c_uint = 0;
+            // SAFETY: device is a live handle; value is a valid out pointer.
+            (unsafe { function(device, argument, &mut value) } == SUCCESS).then_some(value)
+        };
+        let mut count: c_uint = 0;
+        // SAFETY: as above.
+        if unsafe { (api.num_fans)(device, &mut count) } != SUCCESS {
+            count = 0;
         }
+        let fans = (0..count)
+            .map(|fan| GpuFan {
+                index: fan,
+                percent: arg_of(api.fan_speed, fan),
+                target_percent: api.target_fan_speed.and_then(|f| arg_of(f, fan)),
+                rpm: api.fan_rpm.and_then(|function| {
+                    let mut info = FanSpeedInfo {
+                        version: FAN_SPEED_INFO_V1,
+                        fan,
+                        speed: 0,
+                    };
+                    // SAFETY: info is a versioned v1 struct as NVML expects.
+                    (unsafe { function(device, &mut info) } == SUCCESS).then_some(info.speed)
+                }),
+            })
+            .collect();
+        SlowReading {
+            max_graphics_clock_mhz: arg_of(api.max_clock, CLOCK_GRAPHICS),
+            fans,
+        }
+    }
+
+    fn read_device(&self, index: u32) -> Option<GpuReading> {
+        let device = self.device(index)?;
         let api = &self.api;
         let u32_of = |function: FnU32| {
             let mut value: c_uint = 0;
@@ -229,7 +287,7 @@ impl Nvml {
         };
         let arg_of = |function: FnArgU32, argument: c_uint| {
             let mut value: c_uint = 0;
-            // SAFETY: as above, with a documented enum or fan index argument.
+            // SAFETY: as above, with a documented enum argument.
             (unsafe { function(device, argument, &mut value) } == SUCCESS).then_some(value)
         };
         let name = {
@@ -250,23 +308,6 @@ impl Nvml {
         let mut memory = Memory::default();
         // SAFETY: memory is a valid out pointer of the v1 layout.
         let memory = (unsafe { (api.memory)(device, &mut memory) } == SUCCESS).then_some(memory);
-        let fans = u32_of(api.num_fans).unwrap_or(0);
-        let fans = (0..fans)
-            .map(|fan| GpuFan {
-                index: fan,
-                percent: arg_of(api.fan_speed, fan),
-                target_percent: api.target_fan_speed.and_then(|f| arg_of(f, fan)),
-                rpm: api.fan_rpm.and_then(|function| {
-                    let mut info = FanSpeedInfo {
-                        version: FAN_SPEED_INFO_V1,
-                        fan,
-                        speed: 0,
-                    };
-                    // SAFETY: info is a versioned v1 struct as NVML expects.
-                    (unsafe { function(device, &mut info) } == SUCCESS).then_some(info.speed)
-                }),
-            })
-            .collect();
         let watts = |milliwatts: Option<u32>| milliwatts.map(|mw| f64::from(mw) / 1000.0);
         Some(GpuReading {
             index,
@@ -277,14 +318,14 @@ impl Nvml {
             power_watts: watts(u32_of(api.power)),
             power_limit_watts: watts(u32_of(api.power_limit)),
             graphics_clock_mhz: arg_of(api.clock, CLOCK_GRAPHICS),
-            max_graphics_clock_mhz: arg_of(api.max_clock, CLOCK_GRAPHICS),
+            max_graphics_clock_mhz: None,
             memory_clock_mhz: arg_of(api.clock, CLOCK_MEMORY),
             memory_used_bytes: memory.as_ref().map(|m| m.used),
             memory_total_bytes: memory.as_ref().map(|m| m.total),
             pstate: u32_of(api.pstate).filter(|state| *state != PSTATE_UNKNOWN),
             pcie_generation: u32_of(api.pcie_generation),
             pcie_width: u32_of(api.pcie_width),
-            fans,
+            fans: Vec::new(),
         })
     }
 }

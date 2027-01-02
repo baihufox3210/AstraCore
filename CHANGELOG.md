@@ -51,6 +51,8 @@ To release `X.Y.Z`:
   without returning it to firmware in between.
 - `astrad` answers requests at once instead of after up to 100 ms, and reads only the CPU
   temperature where it needs nothing else.
+- GPU fans and the maximum GPU clock are read at most every 3 s; they took nearly all of the
+  CPU time of a telemetry sample.
 
 ### Fixed
 - An output that cannot be handed back to firmware is held at full speed until it can.
@@ -72,6 +74,11 @@ To release `X.Y.Z`:
 - A curve sets its output again when another program, or the firmware after a suspend,
   changed it.
 - `astra fans set` and `astra fans auto` name the detected fan chip and warn about pumps.
+- The fan detection preview no longer reports outputs run by astrad's own curves as
+  controlled by another program, and counts them in the estimated time. They are marked
+  `driven_by_astrad` in JSON.
+- After a crash the fans are also released when their driver had loaded after `astrad`
+  started: recorded firmware modes are now saved with the hardware fingerprint.
 - `astra-helper install` now creates the `astracore` group through sysusers; without it,
   installs made by the helper could not grant socket access to group members.
 
