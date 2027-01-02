@@ -2,15 +2,21 @@
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::util::invalid_data as invalid;
+use crate::{
+    deadline::{self, Deadline},
+    util::invalid_data as invalid,
+};
 use astracore_types::Rgb;
 
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// For a whole operation with all its requests. The caller may hold the lighting lock, and a
+/// daemon that hangs must not hold up the other lights. Version 1.2.4 takes about 50 ms for
+/// each request, and an operation makes at most three.
+const OPERATION_TIME: Duration = Duration::from_secs(5);
 
 fn read_response(reader: impl Read) -> io::Result<Value> {
     let mut line = Vec::new();
@@ -41,13 +47,22 @@ fn read_response(reader: impl Read) -> io::Result<Value> {
     }
 }
 
-fn request(socket: &Path, request: &Value) -> io::Result<Value> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+fn request(socket: &Path, request: &Value, deadline: Instant) -> io::Result<Value> {
     let mut message = serde_json::to_vec(request).map_err(|error| invalid(error.to_string()))?;
     message.push(b'\n');
-    stream.write_all(&message)?;
+    exchange(socket, &message, deadline).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => io::Error::new(
+            io::ErrorKind::TimedOut,
+            "lianli-daemon did not answer in time",
+        ),
+        _ => error,
+    })
+}
+
+fn exchange(socket: &Path, message: &[u8], deadline: Instant) -> io::Result<Value> {
+    let stream = deadline::connect(socket, deadline)?;
+    let mut stream = Deadline::until(&stream, deadline);
+    stream.write_all(message)?;
     read_response(stream)
 }
 
@@ -160,9 +175,13 @@ fn screen_id(usb_id: &str) -> String {
 
 /// Read-only readiness check. The instance changes on daemon restart.
 pub fn ready_instance(socket: &Path, usb_id: &str) -> io::Result<String> {
-    let identity = request(socket, &json!({"method":"GetDaemonInfo"}))?;
+    ready_instance_by(socket, usb_id, Instant::now() + OPERATION_TIME)
+}
+
+fn ready_instance_by(socket: &Path, usb_id: &str, deadline: Instant) -> io::Result<String> {
+    let identity = request(socket, &json!({"method":"GetDaemonInfo"}), deadline)?;
     let instance = instance_id(&identity)?;
-    let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}))?;
+    let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}), deadline)?;
     validate_target(&capabilities, &screen_id(usb_id), "Static")?;
     Ok(instance.to_owned())
 }
@@ -181,14 +200,15 @@ pub fn set_effect_brightness(
         )));
     }
     let device_id = screen_id(usb_id);
-    let identity = request(socket, &json!({"method":"GetDaemonInfo"}))?;
-    let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}))?;
+    let deadline = Instant::now() + OPERATION_TIME;
+    let identity = request(socket, &json!({"method":"GetDaemonInfo"}), deadline)?;
+    let capabilities = request(socket, &json!({"method":"GetRgbCapabilities"}), deadline)?;
     let colors = validate_target(&capabilities, &device_id, mode)?;
     let guarded = guarded_request(
         &identity,
         effect_request(&device_id, mode, rgb, colors, percent),
     )?;
-    request(socket, &guarded)?;
+    request(socket, &guarded, deadline)?;
     Ok(())
 }
 
@@ -267,6 +287,34 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
         assert!(missing.to_string().contains("not listed"));
         assert_eq!(detected, "test-instance");
+    }
+
+    #[test]
+    fn one_deadline_covers_every_request_of_an_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let identity = json!({
+                "version":"1.2.4", "protocol_version":1,
+                "instance_id":"test-instance", "capabilities":["guarded_writes"]
+            });
+            writeln!(first, "{}", json!({"status":"ok", "data":identity})).unwrap();
+            // The second answer never ends, though something arrives all the time.
+            let (mut second, _) = listener.accept().unwrap();
+            while second.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let error =
+            ready_instance_by(&socket, "6-9.3", started + Duration::from_millis(300)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("lianli-daemon"));
+        // Less than the 3 s each read once had.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
     }
 
     #[test]

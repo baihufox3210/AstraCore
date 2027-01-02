@@ -19,6 +19,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -470,6 +474,18 @@ impl SlowGpuReadings {
     }
 }
 
+/// Makes a [`Sampler`] take a new sample at the next request, from outside its lock: a sample
+/// can take as long as the NVIDIA driver does, and whoever changed a setting must not wait
+/// for it.
+#[derive(Debug, Clone, Default)]
+pub struct Invalidator(Arc<AtomicBool>);
+
+impl Invalidator {
+    pub fn invalidate(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// All state carried between telemetry samples. The daemon keeps one for its lifetime;
 /// a one-shot reader gets no power or load until the second sample.
 pub struct Sampler {
@@ -483,6 +499,7 @@ pub struct Sampler {
     nvml: NvmlSession,
     slow_gpu: SlowGpuReadings,
     recent: Option<(Instant, Telemetry)>,
+    stale: Invalidator,
 }
 
 impl Default for Sampler {
@@ -514,7 +531,12 @@ impl Sampler {
             nvml: NvmlSession::New,
             slow_gpu: SlowGpuReadings::default(),
             recent: None,
+            stale: Invalidator::default(),
         }
+    }
+
+    pub fn invalidator(&self) -> Invalidator {
+        self.stale.clone()
     }
 
     pub fn profile(&self) -> Option<&BoardProfile> {
@@ -567,7 +589,8 @@ impl Sampler {
         self.core.sample();
     }
 
-    /// Force the next display request to refresh, e.g. after a CPU profile change.
+    /// Force the next display request to refresh. See [`Invalidator`] for doing so without
+    /// access to the sampler.
     pub fn invalidate(&mut self) {
         self.recent = None;
     }
@@ -583,6 +606,10 @@ impl Sampler {
         now: Instant,
         sample: impl FnOnce(&mut Self) -> Telemetry,
     ) -> Telemetry {
+        // Cleared before sampling, so a change during the sample counts for the next one.
+        if self.stale.0.swap(false, Ordering::SeqCst) {
+            self.invalidate();
+        }
         if let Some((at, reading)) = &self.recent
             && now.duration_since(*at) < TELEMETRY_WINDOW
         {
@@ -944,6 +971,34 @@ mod tests {
             sampler.read_cached_at(now, &mut sample).tctl_celsius,
             Some(5.0)
         );
+    }
+
+    #[test]
+    fn a_change_during_a_sample_is_seen_by_the_next_request() {
+        let mut sampler = Sampler::without_board_profile();
+        let changed = sampler.invalidator();
+        let now = Instant::now();
+        let mut count = 0;
+        let mut read = |sampler: &mut Sampler, change: bool| {
+            let reading = sampler.read_cached_at(now, |_| {
+                count += 1;
+                if change {
+                    changed.invalidate();
+                }
+                serde_json::from_value(serde_json::json!({
+                    "cpu": {"supported": false}, "ccd_celsius": [], "voltages": [],
+                    "fans": [], "unused_headers": [], "gpus": [], "errors": [],
+                    "tctl_celsius": count,
+                }))
+                .unwrap()
+            });
+            reading.tctl_celsius.unwrap()
+        };
+        assert_eq!(read(&mut sampler, true), 1.0);
+        assert_eq!(read(&mut sampler, false), 2.0);
+        assert_eq!(read(&mut sampler, false), 2.0, "invalidated only once");
+        sampler.invalidator().invalidate();
+        assert_eq!(read(&mut sampler, false), 3.0);
     }
 
     #[test]

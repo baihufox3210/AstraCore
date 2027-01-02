@@ -84,7 +84,8 @@ pub enum FanState {
     ReleasePending {
         reason: String,
     },
-    /// Firmware control during a pause, or after failure until the plan changes or astrad restarts.
+    /// Firmware control during a pause, or after a failure: the curve is tried again a few
+    /// times, then stays off until the plan changes or astrad restarts.
     Released {
         reason: String,
     },

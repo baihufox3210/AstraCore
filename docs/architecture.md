@@ -24,6 +24,7 @@ lighting orchestration; applications own argument parsing and presentation.
 | `astracore_core::fan_map` | Fan knowledge of the machine: detection results, roles, hardware fingerprint |
 | `astracore_core::fan_probe` | Detection of which fan inputs follow which output, over an abstract chip |
 | `astracore_backends::nvidia_nvml` | Read-only NVIDIA GPU readings through NVML, loaded at runtime |
+| `astracore_backends::deadline` | Unix socket connections and transfers with one time limit for the whole operation |
 | `astracore_backends::cpu_pstate` | Verified amd-pstate-epp governor/EPP/boost writes with rollback |
 | `astracore-hal` | `TemperatureSensor` / `PwmOutput` traits used by control loops |
 | `astracore-policy` | Per-request authorization of daemon clients |
