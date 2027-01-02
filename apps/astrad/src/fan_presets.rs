@@ -71,6 +71,16 @@ fn used_by(name: &str, custom: Option<&str>) -> Vec<Mode> {
         .collect()
 }
 
+/// Take the curves on `pumps` out of a plan.
+pub(crate) fn exclude_pumps(pumps: &[u8], plan: &mut FanPlan) {
+    let count = plan.curves.len();
+    plan.curves.retain(|curve| !pumps.contains(&curve.channel));
+    if plan.curves.len() != count {
+        plan.firmware = plan.curves.is_empty();
+        plan.note = Some("PWM outputs assigned to pumps stay under firmware control".to_owned());
+    }
+}
+
 impl Daemon {
     /// Roles of the outputs that have one: the board profile first, then what the user
     /// confirmed.
@@ -106,7 +116,7 @@ impl Daemon {
     }
 
     /// Why a saved preset cannot run here, if it cannot.
-    fn preset_problem(
+    pub(crate) fn preset_problem(
         &self,
         name: &str,
         curves: &[FanCurve],
@@ -181,17 +191,6 @@ impl Daemon {
             .collect()
     }
 
-    pub(crate) fn exclude_pumps(&self, plan: &mut FanPlan) {
-        let pumps = self.pump_pwms();
-        let count = plan.curves.len();
-        plan.curves.retain(|curve| !pumps.contains(&curve.channel));
-        if plan.curves.len() != count {
-            plan.firmware = plan.curves.is_empty();
-            plan.note =
-                Some("PWM outputs assigned to pumps stay under firmware control".to_owned());
-        }
-    }
-
     /// Recompute the fan plan of the recorded profile; true when the running curves change.
     /// The fan loop notices the new generation within one interval and restarts.
     pub(crate) fn refresh_fan_plan(&self) -> bool {
@@ -207,7 +206,7 @@ impl Daemon {
             },
             None => FanPlan::resolve(None, &self.presets(), &self.config.fan_curves),
         };
-        self.exclude_pumps(&mut plan);
+        exclude_pumps(&self.pump_pwms(), &mut plan);
         let mut current = lock(&self.fan_plan);
         if current.1 == plan {
             return false;

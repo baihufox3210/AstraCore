@@ -50,27 +50,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> io::Result<()> {
+    if args.release_fans {
+        return release_fans(&args.config);
+    }
     let config = ServiceConfig::load(&args.config)?;
     // First start after the rename from asusio: carry the recorded state over.
     if config.state_file == Path::new(DEFAULT_STATE)
         && carry_over(Path::new(LEGACY_STATE), &config.state_file)?
     {
         eprintln!("state: carried over from {LEGACY_STATE}");
-    }
-    if args.release_fans {
-        let state = State::load(&config.state_file)?;
-        if state.firmware_enable.is_empty() {
-            return Ok(());
-        }
-        let hardware = fan_presets::fan_hardware()?;
-        let board = astracore_discovery::discover_board().ok();
-        let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
-        if state.fan_fingerprint.as_deref() != Some(&fingerprint) {
-            eprintln!("fans: skipping emergency restore for a different hardware fingerprint");
-            return Ok(());
-        }
-        let channels: Vec<_> = state.firmware_enable.keys().copied().collect();
-        return fans::release_all(&channels, &state.firmware_enable);
     }
     // A panic in any thread must end the process so ExecStopPost releases the fans.
     let default_hook = std::panic::take_hook();
@@ -93,7 +81,10 @@ fn run(args: Args) -> io::Result<()> {
     daemon.check_config_pumps()?;
     eprintln!("astrad {} started", env!("CARGO_PKG_VERSION"));
     // Before the fan loop starts, so it begins with the recorded profile's curves.
-    daemon.restore_profile_at_startup();
+    let profile = daemon.restore_profile_at_startup().map(|rest| {
+        let daemon = daemon.clone();
+        thread::spawn(move || daemon.retry_profile(rest))
+    });
     let restore = daemon.config.restore_lighting.then(|| {
         let daemon = daemon.clone();
         thread::spawn(move || daemon.restore_at_startup())
@@ -107,9 +98,31 @@ fn run(args: Args) -> io::Result<()> {
     let served = server::serve(&daemon);
     notify::stopping();
     signals::request_stop();
-    for handle in [fans, restore].into_iter().flatten() {
+    for handle in [fans, restore, profile].into_iter().flatten() {
         let _ = handle.join();
     }
     eprintln!("astrad stopped");
     served
+}
+
+/// Hand back every output astrad took over (its firmware mode was recorded first) and that is
+/// still under manual control, so a crash never leaves a fan at a manual duty. A broken
+/// configuration must not prevent this, so whatever can still be read from it is used.
+fn release_fans(path: &Path) -> io::Result<()> {
+    let config = ServiceConfig::load(path).unwrap_or_else(|error| {
+        eprintln!("astrad: {error}; releasing the fans without a valid configuration");
+        ServiceConfig::salvage(path)
+    });
+    let state = State::load(&config.state_file)?;
+    if state.firmware_enable.is_empty() {
+        return Ok(());
+    }
+    let hardware = fan_presets::fan_hardware()?;
+    let board = astracore_discovery::discover_board().ok();
+    let fingerprint = fan_map::fingerprint(board.as_ref(), &hardware.controller);
+    if state.fan_fingerprint.as_deref() != Some(&fingerprint) {
+        eprintln!("fans: skipping emergency restore for a different hardware fingerprint");
+        return Ok(());
+    }
+    fans::release_all(&state.firmware_enable)
 }

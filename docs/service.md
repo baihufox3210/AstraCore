@@ -17,6 +17,8 @@ stops and removes it, but keeps `/var/lib/astracore`. Without pacman, run
 `cargo build --release --workspace`, then
 `sudo ./target/release/astra-helper install --execute`. The helper does the
 same into `/usr/local/bin`. Without `--execute`, it only previews.
+Installing again replaces the binaries and restarts the service. A module that cannot be
+loaded (`nct6775` on a board without such a chip) only gives a warning.
 
 **How it works.** While astrad is running, `lighting set --execute` goes through
 its socket, `/run/astracore/astrad.sock`. The output is labeled "via astrad",
@@ -27,7 +29,8 @@ later `lighting calibrate` applies on the next restore. The configuration must
 be a regular file owned by the requesting user, so the root daemon never reads
 files on another user's behalf. `--direct` writes hardware without the daemon,
 and that write is not recorded. At boot, targets other than the Lian Li screen
-are retried every 10 seconds for 10 minutes. The screen is checked every 10
+are retried every 10 seconds for 10 minutes, and so is a Sync configuration that cannot be
+read yet (shown as target `all` by `daemon status`). The screen is checked every 10
 seconds while restore is enabled, including after login, USB reconnection or
 a restart of `lianli-daemon`. `astra daemon status` shows
 progress, and `astra daemon restore` reapplies the recorded lighting now.
@@ -57,9 +60,11 @@ non-decreasing duty from 30% to 100%, and must end at 100%. Duty rises
 immediately; it falls only after the temperature drops by the hysteresis.
 A missing, ambiguous or implausible sensor reading, a failed PWM write, or
 daemon shutdown triggers a return to firmware control. If the handoff fails,
-astrad reports `release_pending` and retries while running. Fan detection and
-new curve takeovers wait for the pending handoffs. After a crash, systemd runs
-`astrad --release-fans`. A curve released after a write error stays off until the
+astrad reports `release_pending`, holds the output at 100% if possible, and retries every
+interval while running. Fan detection and new curve takeovers wait for the pending
+handoffs. After a crash, systemd runs `astrad --release-fans`. A broken `astrad.json` stops
+the service from starting, but not `--release-fans`: it uses the state file named there if
+that can still be read, or else the default one. A curve released after a write error stays off until the
 plan changes or the daemon restarts. Restart the service after editing the file.
 
 **Watchdog.** The unit is `Type=notify` with `WatchdogSec=30`: astrad reports ready once
@@ -85,7 +90,9 @@ newline-delimited JSON with one request per connection. Methods: `status`,
 `get_profiles`, `set_profile`, `telemetry`, `get_fans`, `set_fan_preset`, `delete_fan_preset`,
 `detect_fans`, `set_fan_role` and `reset_fans`.
 Setting a profile (`set_profile` with `execute`) is a hardware write and is
-authorized like lighting writes.
+authorized like lighting writes. At most 64 connections are served at once, 16 per user
+(2 for users who are not allowed); a request must arrive, and its response be read, within
+5 seconds each.
 
 ## Saving fan curves without authentication
 

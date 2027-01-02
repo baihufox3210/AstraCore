@@ -2,7 +2,6 @@
 use astracore_backends::fan_hwmon;
 use astracore_discovery::{hwmon, sysfs};
 pub use astracore_hal::{PwmOutput, TemperatureSensor};
-use astracore_types::SensorValue;
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 
@@ -250,7 +249,7 @@ impl ThermalGuard {
     }
 }
 
-/// Reads one temperature through hwmon discovery; the chip/label pair must be unique.
+/// Reads one hwmon temperature; the chip/label pair must be unique.
 pub struct HwmonTemperature {
     sensor: SensorRef,
     root: PathBuf,
@@ -276,20 +275,11 @@ impl TemperatureSensor for HwmonTemperature {
     }
 
     fn read_celsius(&mut self) -> io::Result<f64> {
-        let report = hwmon::discover(&self.root)?;
-        let readings: Vec<_> = report
-            .devices
-            .iter()
-            .filter(|device| device.name == self.sensor.chip)
-            .flat_map(|device| &device.sensors)
-            .filter(|sensor| sensor.label == self.sensor.label)
-            .filter_map(|sensor| match sensor.value {
-                SensorValue::Temperature { milli_celsius } => Some(milli_celsius),
-                SensorValue::FanSpeedRpm { .. } => None,
-            })
-            .collect();
+        let readings = hwmon::temperatures(&self.root, &self.sensor.chip, |label| {
+            label == self.sensor.label
+        })?;
         match readings.as_slice() {
-            [milli] => Ok(*milli as f64 / 1000.0),
+            [(_, milli)] => Ok(*milli as f64 / 1000.0),
             [] => Err(invalid(format!(
                 "temperature {} not found",
                 self.describe()

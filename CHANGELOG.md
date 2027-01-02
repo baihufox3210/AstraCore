@@ -39,8 +39,22 @@ To release `X.Y.Z`:
   `/sys` and `/dev` stay writable.
 - Documentation moved from the README into `docs/`.
 - Minimum supported Rust version is 1.88. Release builds use fat LTO.
+- Switching fan presets passes an output that both presets drive directly to its new curve,
+  without returning it to firmware in between.
+- `astrad` answers requests at once instead of after up to 100 ms, and reads only the CPU
+  temperature where it needs nothing else.
 
 ### Fixed
+- An output that cannot be handed back to firmware is held at full speed until it can.
+- `astrad --release-fans` retries failed writes and works with a broken `astrad.json`.
+- Clients can no longer exhaust the daemon's file descriptors: connections are limited in
+  total, per user and in time.
+- CPU settings and the fan preset are restored independently at boot, and retried.
+- A Sync lighting configuration that is not readable yet at boot is waited for.
+- `restore_lighting` reports an unreadable configuration instead of restoring nothing.
+- Fan detection waits long enough for every allowed `fan_interval_ms`.
+- `astra-helper install` restarts an already running service, and a kernel module that
+  cannot be loaded no longer aborts it.
 - `astra-helper install` now creates the `astracore` group through sysusers; without it,
   installs made by the helper could not grant socket access to group members.
 

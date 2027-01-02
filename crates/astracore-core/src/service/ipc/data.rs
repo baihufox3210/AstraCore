@@ -2,7 +2,7 @@
 //! Field names are part of the wire format; GUIs deserialize these same types.
 use super::{FanKind, FanRole, GpuReading, RoleSource};
 use crate::{
-    cpu_profile::{Custom, FanPlan, Mode, Profile},
+    cpu_profile::{Custom, FanPlan, Mode, Profile, Settings},
     fan_curve::FanCurve,
     fan_map::ProbedChannel,
     lighting::{Availability, EffectInfo, TargetKind},
@@ -131,11 +131,11 @@ pub struct CpuSummary {
 }
 
 impl CpuSummary {
-    /// Whether the observed state equals `profile`'s CPU settings.
-    pub fn matches(&self, profile: &Profile) -> bool {
-        self.governor.as_deref() == Some(profile.cpu.governor.as_str())
-            && self.epp.as_deref() == Some(profile.cpu.epp.as_str())
-            && self.boost == Some(profile.cpu.boost)
+    /// Whether the observed state equals `settings`.
+    pub fn matches(&self, settings: &Settings) -> bool {
+        self.governor.as_deref() == Some(settings.governor.as_str())
+            && self.epp.as_deref() == Some(settings.epp.as_str())
+            && self.boost == Some(settings.boost)
     }
 }
 

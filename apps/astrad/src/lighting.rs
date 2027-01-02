@@ -416,24 +416,28 @@ impl Daemon {
         })
     }
 
-    /// Aliases the current mode restores; Sync mode needs the recorded configuration.
-    fn restore_aliases(&self) -> Vec<String> {
+    /// Aliases the current mode restores. Sync mode needs the recorded configuration to
+    /// know them, and fails while that cannot be read.
+    fn restore_aliases(&self) -> io::Result<Vec<String>> {
         let state = lock(&self.state).clone();
         let configured = match (&state.lighting_config, state.lighting_mode) {
-            (Some(path), LightingMode::Sync) => match read_config(path, state.config_owner) {
-                Ok(config) => config.targets.into_keys().collect(),
-                Err(error) => {
-                    eprintln!("restore: cannot read {}: {error}", path.display());
-                    Vec::new()
-                }
-            },
+            (Some(path), LightingMode::Sync) => read_config(path, state.config_owner)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("cannot read {}: {error}", path.display()),
+                    )
+                })?
+                .targets
+                .into_keys()
+                .collect(),
             _ => Vec::new(),
         };
-        state.restore_aliases(configured.iter().map(String::as_str))
+        Ok(state.restore_aliases(configured.iter().map(String::as_str)))
     }
 
     /// Reapply one alias from the latest recorded state of the current mode.
-    fn restore_one(&self, alias: &str) -> io::Result<()> {
+    fn restore_one(&self, alias: &str) -> TargetResult {
         let _hardware = lock(&self.hardware);
         let (path, owner, desired) = {
             let state = lock(&self.state);
@@ -443,42 +447,39 @@ impl Daemon {
                 state.desired(alias),
             )
         };
-        let (Some(path), Some(desired)) = (path, desired) else {
-            return Ok(());
+        let error = match (path, desired) {
+            (Some(path), Some(desired)) => match read_config(&path, owner) {
+                Ok(config) => self
+                    .run_jobs(&config, &[(alias.to_owned(), desired)], true)
+                    .into_iter()
+                    .find_map(|target| target.error),
+                Err(error) => Some(error.to_string()),
+            },
+            _ => None,
         };
-        let config = read_config(&path, owner)?;
-        let result = self.run_jobs(&config, &[(alias.to_owned(), desired)], true);
-        match result.into_iter().next().and_then(|target| target.error) {
-            Some(error) => Err(io::Error::other(error)),
-            None => Ok(()),
+        TargetResult {
+            alias: alias.to_owned(),
+            output: desired.map_or([0; 3], |desired| desired.rgb),
+            error,
         }
     }
 
     /// Reapply every alias of the current mode once, now.
-    pub fn restore_now(&self) -> Vec<TargetResult> {
-        self.restore_aliases()
-            .into_iter()
-            .map(|alias| {
-                let error = self
-                    .restore_one(&alias)
-                    .err()
-                    .map(|error| error.to_string());
-                let output = lock(&self.state)
-                    .desired(&alias)
-                    .map_or([0; 3], |desired| desired.rgb);
-                TargetResult {
-                    alias,
-                    output,
-                    error,
-                }
-            })
-            .collect()
+    pub fn restore_now(&self) -> io::Result<Vec<TargetResult>> {
+        Ok(self
+            .restore_aliases()?
+            .iter()
+            .map(|alias| self.restore_one(alias))
+            .collect())
     }
 
     /// Boot restore: retry targets that are not ready yet, within a bounded window.
     pub fn restore_at_startup(&self) {
         let mut applied = BTreeMap::new();
-        self.restore_boot_targets(&mut applied);
+        self.restore_until(&mut applied, Instant::now() + RESTORE_WINDOW, || {
+            signals::sleep(RESTORE_RETRY)
+        });
+        // Screens come and go with the login session and the USB connection.
         while !signals::stopping() {
             self.reconcile_screens(&mut applied);
             if !signals::sleep(RESTORE_RETRY) {
@@ -577,8 +578,52 @@ impl Daemon {
         *applied = ready;
     }
 
-    fn restore_boot_targets(&self, applied: &mut ScreenConnections) {
-        let mut aliases = self.restore_aliases();
+    /// The targets to restore at boot, waiting for the configuration if it cannot be read
+    /// yet (e.g. a home directory that is mounted later). `None` after giving up.
+    fn wait_for_aliases(
+        &self,
+        deadline: Instant,
+        wait: &mut impl FnMut() -> bool,
+    ) -> Option<Vec<String>> {
+        let mut reported = None;
+        for attempts in 1.. {
+            let error = match self.restore_aliases() {
+                Ok(aliases) => return Some(aliases),
+                Err(error) => error.to_string(),
+            };
+            // Shown by `daemon status` in place of the targets that are not known yet.
+            *lock(&self.restore) = vec![RestoreEntry {
+                alias: ALL.to_owned(),
+                applied: false,
+                attempts,
+                last_error: Some(error.clone()),
+            }];
+            if Instant::now() >= deadline {
+                eprintln!("restore: giving up: {error}");
+                return None;
+            }
+            if reported.as_ref() != Some(&error) {
+                eprintln!("restore: waiting: {error}");
+                reported = Some(error);
+            }
+            if !wait() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Restore the recorded targets until `deadline`. Screens are left to
+    /// [`reconcile_screens`](Self::reconcile_screens), which goes on afterwards.
+    fn restore_until(
+        &self,
+        applied: &mut ScreenConnections,
+        deadline: Instant,
+        mut wait: impl FnMut() -> bool,
+    ) {
+        let Some(mut aliases) = self.wait_for_aliases(deadline, &mut wait) else {
+            return;
+        };
         let state = lock(&self.state).clone();
         if let Some(path) = &state.lighting_config
             && let Ok(config) = read_config(path, state.config_owner)
@@ -590,11 +635,6 @@ impl Daemon {
                 )
             });
         }
-        if aliases.is_empty() {
-            eprintln!("restore: no recorded lighting state");
-            return;
-        }
-        eprintln!("restore: {:?} mode", lock(&self.state).lighting_mode);
         *lock(&self.restore) = aliases
             .iter()
             .map(|alias| RestoreEntry {
@@ -604,7 +644,11 @@ impl Daemon {
                 last_error: None,
             })
             .collect();
-        let deadline = Instant::now() + RESTORE_WINDOW;
+        if aliases.is_empty() {
+            eprintln!("restore: no recorded lighting state");
+            return;
+        }
+        eprintln!("restore: {:?} mode", lock(&self.state).lighting_mode);
         loop {
             self.reconcile_screens(applied);
             let pending: Vec<_> = lock(&self.restore)
@@ -617,17 +661,17 @@ impl Daemon {
                 return;
             }
             for alias in pending {
-                let result = self.restore_one(&alias);
+                let error = self.restore_one(&alias).error;
                 let mut entries = lock(&self.restore);
                 if let Some(entry) = entries.iter_mut().find(|entry| entry.alias == alias) {
                     entry.attempts += 1;
-                    match result {
-                        Ok(()) => {
+                    match error {
+                        None => {
                             entry.applied = true;
                             entry.last_error = None;
                             eprintln!("restore: {alias} applied");
                         }
-                        Err(error) => entry.last_error = Some(error.to_string()),
+                        error => entry.last_error = error,
                     }
                 }
             }
@@ -644,7 +688,7 @@ impl Daemon {
                 }
                 return;
             }
-            if !signals::sleep(RESTORE_RETRY) {
+            if !wait() {
                 return;
             }
         }
@@ -654,7 +698,94 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astracore_core::lighting::config::{Device, Target};
+    use crate::daemon::tests::daemon;
+    use astracore_core::lighting::config::{self, Device, Target};
+    use std::{fs, thread};
+
+    const RED: LightingState = LightingState {
+        rgb: [255, 0, 0],
+        brightness: 100,
+        calibrated: true,
+        effect: Effect::Static,
+    };
+
+    /// A daemon in Sync mode, and the configuration it refers to (not written yet). Its one
+    /// target is at a path no machine has, so nothing can be written to hardware.
+    fn synced(name: &str) -> (Daemon, crate::daemon::tests::Directory, PathBuf, Vec<u8>) {
+        let (daemon, directory) = daemon(name);
+        let path = directory.0.join("lighting.json");
+        let config = Config {
+            schema_version: 1,
+            host_fingerprint: Some(config::host().unwrap()),
+            targets: [(
+                "keyboard".to_owned(),
+                target(Device::ScopeKeyboard {
+                    physical_path: "astracore-test-missing".into(),
+                }),
+            )]
+            .into(),
+        };
+        let json = serde_json::to_vec(&config).unwrap();
+        {
+            let mut state = lock(&daemon.state);
+            state.bind_lighting_config(path.clone(), None);
+            state.record_sync(RED, ["keyboard"]);
+        }
+        (daemon, directory, path, json)
+    }
+
+    #[test]
+    fn boot_restore_waits_for_an_unreadable_sync_configuration() {
+        let (daemon, _directory, path, json) = synced("sync-wait");
+        assert!(daemon.restore_now().is_err(), "not `nothing recorded`");
+        let mut waits = 0;
+        daemon.restore_until(
+            &mut BTreeMap::new(),
+            Instant::now() + Duration::from_secs(60),
+            || {
+                waits += 1;
+                let entries = lock(&daemon.restore).clone();
+                assert_eq!(entries.len(), 1);
+                if waits <= 2 {
+                    assert_eq!(
+                        (entries[0].alias.as_str(), entries[0].attempts),
+                        (ALL, waits)
+                    );
+                } else {
+                    assert_eq!(entries[0].alias, "keyboard");
+                    assert_eq!(entries[0].attempts, 1, "the target itself was tried");
+                }
+                if waits == 2 {
+                    fs::write(&path, &json).unwrap();
+                }
+                waits < 3
+            },
+        );
+        assert_eq!(waits, 3);
+
+        // It gives up at the deadline.
+        fs::remove_file(&path).unwrap();
+        daemon.restore_until(&mut BTreeMap::new(), Instant::now(), || {
+            panic!("the time is over")
+        });
+        assert!(lock(&daemon.restore)[0].last_error.is_some());
+    }
+
+    #[test]
+    fn a_restore_waiting_for_the_hardware_uses_the_latest_settings() {
+        let (daemon, _directory, path, json) = synced("restore-race");
+        fs::write(&path, &json).unwrap();
+        let blue = [0, 0, 255];
+        thread::scope(|scope| {
+            // Another request is writing; the restore has to wait for it.
+            let writing = lock(&daemon.hardware);
+            let restore = scope.spawn(|| daemon.restore_one("keyboard"));
+            thread::sleep(Duration::from_millis(100));
+            lock(&daemon.state).sync = Some(LightingState { rgb: blue, ..RED });
+            drop(writing);
+            assert_eq!(restore.join().unwrap().output, blue);
+        });
+    }
 
     fn target(device: Device) -> Target {
         Target {

@@ -12,7 +12,6 @@ use crate::{
 };
 use astracore_backends::{cpu_pstate, fan_hwmon, nvidia_nvml::Nvml};
 use astracore_discovery::{hwmon, sysfs};
-use astracore_types::SensorValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -240,25 +239,14 @@ pub fn tctl() -> io::Result<f64> {
 
 /// `Tccd1`, `Tccd2`, ... from k10temp.
 fn ccd_temperatures() -> Vec<LabeledValue> {
-    let Ok(report) = hwmon::discover(sysfs::HWMON) else {
-        return Vec::new();
-    };
-    let mut values: Vec<_> = report
-        .devices
-        .iter()
-        .filter(|device| device.name == "k10temp")
-        .flat_map(|device| &device.sensors)
-        .filter(|sensor| sensor.label.starts_with("Tccd"))
-        .filter_map(|sensor| match sensor.value {
-            SensorValue::Temperature { milli_celsius } => Some(LabeledValue {
-                label: sensor.label.clone(),
-                value: milli_celsius as f64 / 1000.0,
-            }),
-            SensorValue::FanSpeedRpm { .. } => None,
+    hwmon::temperatures(sysfs::HWMON, "k10temp", |label| label.starts_with("Tccd"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(label, milli)| LabeledValue {
+            label,
+            value: milli as f64 / 1000.0,
         })
-        .collect();
-    values.sort_by(|a, b| a.label.cmp(&b.label));
-    values
+        .collect()
 }
 
 /// The hwmon directory of the chip named `name`, if exactly one exists.

@@ -111,10 +111,7 @@ pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevic
                     continue;
                 };
 
-                let label = read_trimmed(&path.join(format!("temp{n}_label")))
-                    .ok()
-                    .filter(|label| !label.is_empty())
-                    .unwrap_or_else(|| format!("temp{n}"));
+                let label = temperature_label(&path, n);
 
                 SensorReading {
                     label,
@@ -183,9 +180,52 @@ pub fn discover(root: impl AsRef<Path>) -> io::Result<DiscoveryReport<HwmonDevic
     Ok(report)
 }
 
+/// Temperatures of the chips named `chip` whose label `wanted` accepts, as label and
+/// millidegrees in label order. Unlike [`discover`], nothing else is read: reading the
+/// sensors of an SSD or a memory module sends a command to the device each time.
+pub fn temperatures(
+    root: impl AsRef<Path>,
+    chip: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> io::Result<Vec<(String, i64)>> {
+    let mut values = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if !read_trimmed(&path.join("name")).is_ok_and(|name| name == chip) {
+            continue;
+        }
+        for attr in fs::read_dir(&path)? {
+            let attr = attr?;
+            let Some(n) = channel_number(&attr.file_name().to_string_lossy(), "temp") else {
+                continue;
+            };
+            let label = temperature_label(&path, n);
+            if !wanted(&label) {
+                continue;
+            }
+            let value = read_trimmed(&attr.path())?.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{chip}/{label}: invalid temperature value"),
+                )
+            })?;
+            values.push((label, value));
+        }
+    }
+    values.sort();
+    Ok(values)
+}
+
+fn temperature_label(path: &Path, channel: u32) -> String {
+    read_trimmed(&path.join(format!("temp{channel}_label")))
+        .ok()
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| format!("temp{channel}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{channel_number, discover, identify_device};
+    use super::{channel_number, discover, identify_device, temperatures};
     use astracore_types::{HwmonDevice, SensorReading, SensorValue};
     use std::{fs, os::unix::fs::symlink, time::SystemTime};
 
@@ -249,6 +289,34 @@ mod tests {
                 .iter()
                 .any(|warning| warning.reason == "invalid temperature value")
         );
+    }
+
+    #[test]
+    fn reads_only_the_wanted_temperatures() {
+        let root = std::env::temp_dir().join(format!("astracore-temps-{}", std::process::id()));
+        let write = |chip: &str, name: &str, text: &str| {
+            fs::create_dir_all(root.join(chip)).unwrap();
+            fs::write(root.join(chip).join(name), format!("{text}\n")).unwrap();
+        };
+        write("hwmon0", "name", "nvme");
+        write("hwmon0", "temp1_input", "must not be read");
+        write("hwmon1", "name", "k10temp");
+        write("hwmon1", "temp1_label", "Tctl");
+        write("hwmon1", "temp1_input", "51250");
+        write("hwmon1", "temp3_label", "Tccd1");
+        write("hwmon1", "temp3_input", "must not be read either");
+        write("hwmon1", "temp4_input", "40000");
+        let read = |label: &str| temperatures(&root, "k10temp", |found| found == label);
+        let tctl = read("Tctl");
+        let unlabeled = read("temp4");
+        let (missing, broken) = (read("Tdie"), read("Tccd1"));
+        let all = temperatures(&root, "k10temp", |label| label != "Tccd1");
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(tctl.unwrap(), [("Tctl".to_owned(), 51250)]);
+        assert_eq!(unlabeled.unwrap(), [("temp4".to_owned(), 40000)]);
+        assert!(missing.unwrap().is_empty());
+        assert!(broken.is_err(), "a wanted but broken sensor is an error");
+        assert_eq!(all.unwrap().len(), 2);
     }
 
     #[test]

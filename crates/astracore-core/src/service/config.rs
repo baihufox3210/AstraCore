@@ -93,6 +93,26 @@ impl ServiceConfig {
         Ok(config)
     }
 
+    /// What can still be used of a configuration [`load`](Self::load) refuses, only for
+    /// handing fans back: the whole of it when it merely fails validation, its state file
+    /// when it has unknown or wrong fields, and the defaults when it is not JSON.
+    pub fn salvage(path: &Path) -> Self {
+        let bytes = fs::read(path).unwrap_or_default();
+        let mut config: Self = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            let state_file = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("state_file")?.as_str().map(PathBuf::from));
+            Self {
+                state_file: state_file.unwrap_or_else(default_state),
+                ..Self::default()
+            }
+        });
+        if !config.state_file.is_absolute() {
+            config.state_file = default_state();
+        }
+        config
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.schema_version != 1 {
             return Err(invalid("unsupported astrad configuration schema"));
@@ -221,5 +241,32 @@ mod tests {
             presets.validate().is_err(),
             "preset curves must end at 100%"
         );
+    }
+
+    #[test]
+    fn a_broken_configuration_still_tells_which_fans_to_release() {
+        let path =
+            std::env::temp_dir().join(format!("astracore-salvage-{}.json", std::process::id()));
+        let salvage = |text: &str| {
+            fs::write(&path, text).unwrap();
+            assert!(ServiceConfig::load(&path).is_err(), "{text}");
+            ServiceConfig::salvage(&path)
+        };
+        // Fails validation only (the curve does not end at 100%): everything is kept.
+        let invalid = salvage(
+            r#"{"state_file":"/a/state.json","fan_curves":[{"channel":2,
+                "sensor":{"chip":"k10temp","label":"Tctl"},
+                "points":[{"celsius":40.0,"percent":30},{"celsius":80.0,"percent":90}]}]}"#,
+        );
+        assert_eq!(invalid.fan_channels(), [2]);
+        assert_eq!(invalid.state_file, Path::new("/a/state.json"));
+        // An unknown field: the state file is still found.
+        let unknown = salvage(r#"{"state_file":"/a/state.json","typo":1}"#);
+        assert_eq!(unknown.state_file, Path::new("/a/state.json"));
+        // Not JSON, or an unusable path: the defaults.
+        for text in [r#"{"state_file":"/a/state.json","#, r#"{"state_file":"x"}"#] {
+            assert_eq!(salvage(text).state_file, Path::new(DEFAULT_STATE));
+        }
+        fs::remove_file(&path).unwrap();
     }
 }
