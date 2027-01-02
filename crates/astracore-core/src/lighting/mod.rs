@@ -18,14 +18,17 @@
 pub mod color;
 pub mod config;
 pub mod info;
+pub mod options;
 mod runtime;
 
 pub use color::{hex, parse_hex};
 pub use config::{Config, Device, Store, Target};
 pub use info::{Availability, Effect, EffectInfo, TargetKind};
+pub use options::{Colors, EffectOptions, OptionSupport};
 pub use runtime::{InterfaceKind, NativeInterface, discover_interfaces};
 
-use crate::util::invalid_data as invalid;
+use crate::util::{invalid_data as invalid, invalid_input};
+pub use astracore_types::Direction;
 use astracore_types::Rgb;
 use color::corrected;
 use config::neutral;
@@ -42,6 +45,7 @@ pub struct Request<'a> {
     pub(crate) brightness: u8,
     pub(crate) calibrated: bool,
     pub(crate) effect: Effect,
+    pub(crate) options: EffectOptions,
 }
 
 impl<'a> Request<'a> {
@@ -53,6 +57,7 @@ impl<'a> Request<'a> {
             brightness: 100,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
         }
     }
 
@@ -74,6 +79,13 @@ impl<'a> Request<'a> {
         self
     }
 
+    /// Speed, direction and further colors; [`plan`] rejects options the effect does not have
+    /// on the target.
+    pub fn options(mut self, options: EffectOptions) -> Self {
+        self.options = options;
+        self
+    }
+
     pub fn target(&self) -> &str {
         self.target
     }
@@ -91,6 +103,8 @@ pub struct PlannedTarget {
     endpoint: runtime::Endpoint,
     output: Rgb,
     effect: Effect,
+    /// With calibrated colors, as `output`.
+    options: EffectOptions,
     brightness: u8,
 }
 
@@ -102,6 +116,17 @@ impl PlannedTarget {
     pub fn output(&self) -> Rgb {
         self.output
     }
+}
+
+/// Refuse percentages above 100.
+pub fn check_percentages(brightness: u8, options: &EffectOptions) -> io::Result<()> {
+    if brightness > 100 {
+        return Err(invalid_input("brightness must be 0..100"));
+    }
+    if options.speed.is_some_and(|speed| speed > 100) {
+        return Err(invalid_input("speed must be 0..100"));
+    }
+    Ok(())
 }
 
 /// Validate all selected bindings before any writes.
@@ -127,12 +152,7 @@ impl<'a> Planner<'a> {
     }
 
     pub fn plan(&self, request: &Request) -> io::Result<Vec<PlannedTarget>> {
-        if request.brightness > 100 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "brightness must be 0..100",
-            ));
-        }
+        check_percentages(request.brightness, &request.options)?;
         let targets = &self.config.targets;
         let selected = |alias: &str| request.target == ALL || alias == request.target;
         if request.target != ALL && !targets.contains_key(request.target) {
@@ -142,23 +162,23 @@ impl<'a> Planner<'a> {
             .iter()
             .filter(|(alias, _)| selected(alias))
             .map(|(alias, configured)| {
-                if !info::supports(&configured.device, request.effect) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("{alias} does not support the {} effect", request.effect),
-                    ));
-                }
+                info::check(alias, &configured.device, request.effect, &request.options)?;
                 let gains = if request.calibrated {
                     configured.white_balance
                 } else {
                     neutral()
                 };
+                let output = |rgb| corrected(rgb, gains, request.brightness);
                 Ok(PlannedTarget {
                     alias: alias.clone(),
                     device: configured.device.clone(),
                     endpoint: runtime::resolve_among(&configured.device, &self.devices)?,
-                    output: corrected(request.rgb, gains, request.brightness),
+                    output: output(request.rgb),
                     effect: request.effect,
+                    options: EffectOptions {
+                        colors: request.options.colors.map(output),
+                        ..request.options
+                    },
                     brightness: request.brightness,
                 })
             })
@@ -181,6 +201,7 @@ pub fn execute(plan: Vec<PlannedTarget>) -> Vec<Outcome> {
                 &target.endpoint,
                 target.output,
                 target.effect,
+                &target.options,
                 target.brightness,
             ),
             alias: target.alias,

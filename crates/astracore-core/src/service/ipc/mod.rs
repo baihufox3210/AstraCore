@@ -10,7 +10,7 @@ pub use crate::fan_map::{FanRole, RoleSource};
 use crate::{
     cpu_profile::{Custom, Mode},
     fan_curve::FanCurve,
-    lighting::Effect,
+    lighting::{Effect, EffectOptions},
     service::{LightingMode, LightingSource},
 };
 pub use astracore_backends::nvidia_nvml::{GpuFan, GpuReading};
@@ -44,6 +44,9 @@ pub enum Request {
         calibrated: bool,
         #[serde(default)]
         effect: Effect,
+        /// Refused if a selected target does not have them.
+        #[serde(default, skip_serializing_if = "EffectOptions::is_default")]
+        options: EffectOptions,
         execute: bool,
     },
     /// Reapply the recorded lighting state now.
@@ -62,6 +65,9 @@ pub enum Request {
         calibrated: bool,
         #[serde(default)]
         effect: Effect,
+        /// Each target uses those it has.
+        #[serde(default, skip_serializing_if = "EffectOptions::is_default")]
+        options: EffectOptions,
         execute: bool,
     },
     /// Preview (or, with `execute`, apply and record) a switch between Sync and
@@ -364,6 +370,7 @@ mod tests {
             brightness: 50,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
             execute: false,
         };
         let mut wire = Vec::new();
@@ -385,10 +392,13 @@ mod tests {
     #[test]
     fn lighting_mode_requests_and_older_clients() {
         let old = r#"{"method":"set_lighting","lighting_config":"/c.json","target":"gpu","rgb":[1,2,3],"brightness":10,"calibrated":true,"execute":true}"#;
-        let Request::SetLighting { effect, .. } = read_request(line(old).as_slice()).unwrap()
+        let Request::SetLighting {
+            effect, options, ..
+        } = read_request(line(old).as_slice()).unwrap()
         else {
             panic!("set_lighting");
         };
+        assert!(options.is_default());
         assert_eq!(
             effect,
             Effect::Static,
@@ -427,6 +437,20 @@ mod tests {
             "rainbow is known"
         );
         let unknown = effect.replace("rainbow", "sparkle");
+        assert!(read_request(line(&unknown).as_slice()).is_err());
+        let adjusted = effect.replace(
+            r#""execute""#,
+            r#""options":{"speed":40,"direction":"up","colors":[[1,2,3]]},"execute""#,
+        );
+        let Request::SetSync { options, .. } = read_request(line(&adjusted).as_slice()).unwrap()
+        else {
+            panic!("set_sync");
+        };
+        assert_eq!(
+            options.to_string(),
+            " colors +010203 speed 40% direction up"
+        );
+        let unknown = adjusted.replace("direction", "angle");
         assert!(read_request(line(&unknown).as_slice()).is_err());
     }
 
@@ -513,6 +537,7 @@ mod properties {
                 brightness,
                 calibrated,
                 effect: Effect::Static,
+                options: EffectOptions::DEFAULT,
                 execute,
             };
             let mut wire = Vec::new();

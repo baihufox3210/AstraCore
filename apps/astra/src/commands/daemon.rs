@@ -67,10 +67,11 @@ fn render_result(
         match light {
             Some(light) => writeln!(
                 out,
-                "{}: requested {} {} -> output {} (brightness {}%)",
+                "{}: requested {} {}{} -> output {} (brightness {}%)",
                 target.alias,
                 light.effect,
                 hex(light.color),
+                light.state().options,
                 hex(target.output),
                 light.brightness
             )?,
@@ -131,6 +132,7 @@ pub fn set(socket: &Path, lighting_config: &Path, args: &SetArgs) -> CliResult {
         brightness: light.brightness,
         calibrated: light.calibrated,
         effect: light.effect,
+        options: light.options,
         execute: args.execute,
     };
     let result: LightingResult = ipc::call(socket, &request)?;
@@ -144,6 +146,7 @@ pub fn sync(socket: &Path, lighting_config: &Path, args: &SyncArgs) -> CliResult
         brightness,
         calibrated,
         effect,
+        options,
     } = args.light.state();
     let request = Request::SetSync {
         lighting_config: config_path(lighting_config)?,
@@ -151,6 +154,7 @@ pub fn sync(socket: &Path, lighting_config: &Path, args: &SyncArgs) -> CliResult
         brightness,
         calibrated,
         effect,
+        options,
         execute: args.execute,
     };
     let result: LightingResult = ipc::call(socket, &request)?;
@@ -194,10 +198,11 @@ fn describe(state: &LightingState) -> String {
         "uncalibrated"
     };
     format!(
-        "{} {} {}% {calibration}",
+        "{} {} {}% {calibration}{}",
         state.effect,
         hex(state.rgb),
-        state.brightness
+        state.brightness,
+        state.options
     )
 }
 

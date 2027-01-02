@@ -96,7 +96,7 @@ can leave some LEDs updated; commands stop on the first error without retry.
 
 Protocol references (wire formats independently implemented in Rust):
 
-- [Scope II keyboard](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/next/Controllers/AsusAuraUSBController/AsusAuraTUFKeyboardController/AsusAuraTUFKeyboardController.cpp)
+- [Scope II keyboard](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/master/Controllers/AsusAuraUSBController/AsusAuraKeyboardController/AsusAuraKeyboardController.cpp)
 - [Universal Screen LED packets](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/LianLiController/LianLiUniversalScreenController/LianLiUniversalScreenController.cpp)
 - [ENE registers and firmware profiles](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusController.cpp)
 - [ENE SMBus transport](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp)
@@ -263,19 +263,55 @@ ENE GPU and DRAM controllers take the same seven effects as modes of register `0
 breathing, 13 random flicker for starry night); only the mode value differs from the
 Static write. The Lian Li screen gets five from lianli-daemon's software modes: static,
 breathing, color cycle (`RainbowMorph`), rainbow and starry night (`Twinkle`). All of them
-were confirmed on the hardware (2026-11-06). The keyboard only has `static`.
-`lighting status` lists each target's effects.
+were confirmed on the hardware (2026-11-06). `lighting status --json` lists each target's
+effects.
 
 A Sync setting with an effect a following target lacks is shown there as a static color
-(same color and brightness), so an animated Sync setting works across mixed devices. A
-target's own setting (`lighting set`) must be an effect it supports; otherwise the request
-is refused.
+(same color and brightness), so an animated Sync setting works across mixed devices.
+Options (below) a target lacks are left out. A target's own setting (`lighting set`) must be
+an effect, with options, that it supports; otherwise the request is refused.
+
+### Keyboard effects
+
+The Scope II RX runs ten effects itself, and they can be adjusted with `--speed`,
+`--direction`, `--colors` and `--random`:
+
+| `--effect` | Shows | `--colors` (after the main color) | `--random` | `--direction` |
+| --- | --- | --- | --- | --- |
+| `static` | one color | | | |
+| `breathing` | fades in and out | second color | yes | |
+| `color_cycle` | all keys go through the colors | | | |
+| `rainbow` | a moving gradient | up to 6 more | | `left`, `right`, `up`, `down` |
+| `starry_night` | twinkling keys | second color, background | yes | |
+| `reactive` | keys light up when pressed | second color | yes | |
+| `ripple` | waves from each key pressed | up to 6 more | yes | |
+| `quicksand` | falling layers | up to 5 more | yes | `down`, `up` |
+| `current` | lines running over the keys | second color, background | yes | |
+| `rain_drop` | falling drops | second color, background | yes | |
+
+```bash
+astra lighting set keyboard 00FFFF --effect ripple --colors FF00FF,FFFF00 --execute
+astra lighting set keyboard FF0000 --effect rainbow --direction right --speed 60 --execute
+astra lighting set keyboard 3286FF --effect reactive --random --execute
+```
+
+`--speed` goes from 0 (slowest) to 100 (fastest) and applies to every effect but `static`;
+88 is the usual speed. The first direction in the table is the usual one. `color_cycle`
+ignores the main color; so does `rainbow` without `--colors`, which shows the usual rainbow.
+`quicksand` has six layers: with fewer colors they repeat, with a single one they are shades
+of it. For a background without a second color, give black first: `--colors 000000,000020`.
+Where the keyboard chooses the colors, it has five brightness levels; only 0% is off.
+
+astrad records the options with the setting and restores them at boot; nothing is saved in
+the keyboard. The keyboard sends every report back, and a write counts as done only after
+that. All ten effects were confirmed by eye (2027-01-02). Other devices have no options yet.
 
 `lighting status --json` (IPC `get_lighting`) returns `mode`, `sync`,
 `lighting_config`, `recorded` (whether astrad restores this configuration) and
 `targets`. Each target has `alias`, `kind` (`board`, `argb`, `keyboard`, `graphics`,
 `memory`, `screen` or `other`), `backend`, `white_balance`, `effects` (`effect`,
-`experimental`), `individual`, `applied` (the effective setting for the current mode, including effect fallback), `availability`
+`experimental`, and `options` with `default_speed`, `directions`, `extra_colors` and
+`random`: what can be adjusted), `individual`, `applied` (the effective setting for the current mode, including effect fallback), `availability`
 (`state`: `available`, `not_ready` or `unavailable`, with a `reason`) and
 `last_error`. Readiness checks sysfs bindings and, for the screen, confirms that
 a compatible `lianli-daemon` lists the 60-LED ring. Results are cached for up to 10

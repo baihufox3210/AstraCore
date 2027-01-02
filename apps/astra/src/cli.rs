@@ -4,7 +4,7 @@ use astracore_backends::aura_hid;
 use astracore_core::{
     cpu_profile::{Epp, Governor, Mode},
     fan_curve::FanCurve,
-    lighting::Effect,
+    lighting::{Colors, Direction, Effect},
     service::{LightingMode, LightingSource},
 };
 use astracore_types::Rgb;
@@ -268,7 +268,7 @@ pub enum ManagedAction {
     },
 }
 
-/// Color, brightness, calibration and effect shared by `set` and `sync`.
+/// Color, brightness, calibration, effect and its options, shared by `set` and `sync`.
 #[derive(Args)]
 pub struct LightArgs {
     #[arg(value_name = "RRGGBB", value_parser = parse::rgb)]
@@ -278,10 +278,26 @@ pub struct LightArgs {
     /// Bypass local compensation for comparison; does not change stored calibration
     #[arg(long)]
     pub uncalibrated: bool,
-    /// Controller effect: static everywhere; on Aura (board, ARGB) also breathing, strobing,
-    /// color_cycle, rainbow, breath_rainbow and starry_night
+    /// Controller effect: static, breathing, color_cycle, rainbow and starry_night everywhere;
+    /// strobing and breath_rainbow except on keyboard and screen; reactive, ripple, quicksand,
+    /// current and rain_drop on the keyboard
     #[arg(long, default_value = "static", value_parser = parse::from_str::<Effect>)]
     pub effect: Effect,
+    /// Keyboard: how fast the effect runs, 0 (slowest) to 100 (fastest); usually 88
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub speed: Option<u8>,
+    /// Keyboard: where the effect goes: left, right, up or down for rainbow, up or down for
+    /// quicksand
+    #[arg(long, value_parser = parse::from_str::<Direction>)]
+    pub direction: Option<Direction>,
+    /// Keyboard: further colors after the main one: 1 for breathing and reactive, 2 for
+    /// starry_night, current and rain_drop (the second is the background), 5 for quicksand, 6
+    /// for rainbow and ripple
+    #[arg(long, value_name = "RRGGBB,...", value_parser = parse::from_str::<Colors>)]
+    pub colors: Option<Colors>,
+    /// Keyboard: random colors, for every effect except static, color_cycle and rainbow
+    #[arg(long)]
+    pub random: bool,
 }
 
 /// A named lighting request. With `--execute`, it goes through astrad when that is

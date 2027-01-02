@@ -185,12 +185,14 @@ fn dispatch(daemon: &Arc<Daemon>, caller: &Caller, request: Request) -> Response
             brightness,
             calibrated,
             effect,
+            options,
             execute,
         } => {
             let request = LightingRequest::new(&target, rgb)
                 .brightness(brightness)
                 .calibrated(calibrated)
-                .effect(effect);
+                .effect(effect)
+                .options(options);
             Response::from_result(daemon.set_lighting(
                 lighting_config,
                 caller.uid,
@@ -207,6 +209,7 @@ fn dispatch(daemon: &Arc<Daemon>, caller: &Caller, request: Request) -> Response
             brightness,
             calibrated,
             effect,
+            options,
             execute,
         } => {
             let desired = LightingState {
@@ -214,6 +217,7 @@ fn dispatch(daemon: &Arc<Daemon>, caller: &Caller, request: Request) -> Response
                 brightness,
                 calibrated,
                 effect,
+                options,
             };
             Response::from_result(daemon.set_sync(lighting_config, caller.uid, desired, execute))
         }

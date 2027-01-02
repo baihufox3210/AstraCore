@@ -2,18 +2,20 @@
 //! Vendor commands are traced in ASUS MB Manager 1.00.11, AacHal_x64_MbMgr.dll;
 //! they cannot be inferred from the descriptor.
 
-use crate::util::{hidraw_path, invalid_data, invalid_input, open_hidraw};
+use crate::util::{
+    await_report, disconnected, hidraw_path, invalid_data, invalid_input, open_hidraw,
+    open_hidraw_exchange,
+};
 use astracore_discovery::{
     hid,
     hid_descriptor::{HidReportDescriptorInfo, HidReportType},
 };
 use astracore_types::{HidDevice, Rgb, UsbId};
 use std::{
-    fs, io,
+    io,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const DEVICE: UsbId = UsbId::new(0x0b05, 0x1cd2);
@@ -188,12 +190,7 @@ fn query(device: &HidDevice, sysfs_root: &Path, payload: &Payload) -> io::Result
     {
         return Err(invalid_data("Aura HID input report layout does not match"));
     }
-    let mut node = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(hidraw_path(device)?)?;
-    let disconnected = || io::Error::new(io::ErrorKind::UnexpectedEof, "HID device disconnected");
+    let mut node = open_hidraw_exchange(device)?;
     let mut buffer = [0_u8; REPORT_BYTES];
     let mut drained = false;
     for _ in 0..32 {
@@ -214,29 +211,18 @@ fn query(device: &HidDevice, sysfs_root: &Path, payload: &Payload) -> io::Result
         ));
     }
     write_report(&mut node, payload)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        match node.read(&mut buffer) {
-            Ok(0) => return Err(disconnected()),
-            Ok(length) => {
-                if let Some(report) = configuration_response(&buffer[..length], payload[0]) {
-                    return Ok(report);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!(
-            "no 64-byte Aura configuration response (41 {:02x}) within 2 seconds",
-            payload[0].wrapping_add(0x80)
-        ),
-    ))
+    await_report(&mut node, Duration::from_secs(2), |report| {
+        configuration_response(report, payload[0])
+    })?
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "no 64-byte Aura configuration response (41 {:02x}) within 2 seconds",
+                payload[0].wrapping_add(0x80)
+            ),
+        )
+    })
 }
 
 /// Query the base configuration once. The descriptor alone does not establish semantics.

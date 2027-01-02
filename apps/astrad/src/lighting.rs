@@ -4,7 +4,7 @@ use crate::{
     signals,
 };
 use astracore_core::{
-    lighting::{self, ALL, Availability, Config, Effect, Request, TargetKind, info},
+    lighting::{self, ALL, Availability, Config, Request, TargetKind, info},
     service::{
         LightingMode, LightingSource, LightingState, State,
         ipc::{LightingReport, LightingResult, RestoreEntry, TargetResult, TargetStatus},
@@ -30,28 +30,23 @@ type Job = (String, LightingState);
 type ScreenConnections = BTreeMap<String, (PathBuf, PathBuf, String)>;
 
 /// What `alias` can show of `desired`: Sync settings reach every following target, and one
-/// whose controller lacks the effect shows the color statically instead of failing (so an
-/// animated Sync setting is possible while, say, the memory only has Static).
+/// whose controller lacks the effect shows the color statically instead of failing (so Sync
+/// can be set to an effect that not every device has). Options are left out likewise.
 fn fit(config: &Config, alias: &str, desired: LightingState) -> LightingState {
-    match config.targets.get(alias) {
-        Some(target) if !info::supports(&target.device, desired.effect) => LightingState {
-            effect: Effect::Static,
-            ..desired
-        },
-        _ => desired,
+    let Some(target) = config.targets.get(alias) else {
+        return desired;
+    };
+    let (effect, options) = info::fit(&target.device, desired.effect, desired.options);
+    LightingState {
+        effect,
+        options,
+        ..desired
     }
 }
 
 /// The configuration owner the daemon must check (`None` for root).
 fn owner(caller: u32) -> Option<u32> {
     (caller != 0).then_some(caller)
-}
-
-fn check_brightness(desired: &LightingState) -> io::Result<()> {
-    if desired.brightness > 100 {
-        return Err(invalid("brightness must be 0..100"));
-    }
-    Ok(())
 }
 
 fn check_target(config: &Config, alias: &str) -> io::Result<()> {
@@ -209,7 +204,7 @@ impl Daemon {
             caller,
             execute,
             |config, recorded, _| {
-                check_brightness(&desired)?;
+                lighting::check_percentages(desired.brightness, &desired.options)?;
                 let selected: Vec<&str> = match request.target() {
                     ALL => aliases(config),
                     alias => {
@@ -219,14 +214,9 @@ impl Daemon {
                 };
                 // A target's own setting must be one it can show (only Sync settings fall
                 // back).
-                if let Some(alias) = selected
-                    .iter()
-                    .find(|alias| !info::supports(&config.targets[**alias].device, desired.effect))
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("{alias} does not support the {} effect", desired.effect),
-                    ));
+                for alias in &selected {
+                    let device = &config.targets[*alias].device;
+                    info::check(alias, device, desired.effect, &desired.options)?;
                 }
                 let jobs = selected
                     .iter()
@@ -267,7 +257,7 @@ impl Daemon {
             caller,
             execute,
             |config, recorded, bound| {
-                check_brightness(&desired)?;
+                lighting::check_percentages(desired.brightness, &desired.options)?;
                 // Targets with settings of their own (custom) keep them; see
                 // `State::record_sync`.
                 let jobs = bound
@@ -680,7 +670,10 @@ impl Daemon {
 mod tests {
     use super::*;
     use crate::daemon::tests::daemon;
-    use astracore_core::lighting::config::{self, Device, Target};
+    use astracore_core::lighting::{
+        Colors, Direction, Effect, EffectOptions,
+        config::{self, Device, Target},
+    };
     use std::{fs, thread};
 
     const RED: LightingState = LightingState {
@@ -688,6 +681,7 @@ mod tests {
         brightness: 100,
         calibrated: true,
         effect: Effect::Static,
+        options: EffectOptions::DEFAULT,
     };
 
     /// A daemon in Sync mode, and the configuration it refers to (not written yet). Its one
@@ -899,8 +893,16 @@ mod tests {
         // Refused requests change nothing.
         let before = state();
         let bright = Request::new("fans", red).brightness(101);
-        let rainbow = Request::new(ALL, red).effect(Effect::Rainbow);
-        for request in [bright, rainbow, Request::new("unknown", red)] {
+        let strobing = Request::new(ALL, red).effect(Effect::Strobing);
+        let fast = EffectOptions {
+            speed: Some(100),
+            ..EffectOptions::DEFAULT
+        };
+        // The keyboard has a speed, the fans do not.
+        let fast = Request::new(ALL, red)
+            .effect(Effect::Breathing)
+            .options(fast);
+        for request in [bright, strobing, fast, Request::new("unknown", red)] {
             assert!(
                 daemon
                     .set_lighting(path.clone(), 0, &request, true)
@@ -936,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_effects_fall_back_to_static_where_missing() {
+    fn sync_settings_are_reduced_to_what_each_target_has() {
         let config = Config {
             schema_version: 1,
             host_fingerprint: None,
@@ -962,14 +964,29 @@ mod tests {
             brightness: 80,
             calibrated: true,
             effect: Effect::Rainbow,
+            options: EffectOptions {
+                speed: Some(40),
+                direction: Some(Direction::Up),
+                colors: Colors::new(&[[255, 0, 0]]).unwrap(),
+                random: false,
+            },
         };
-        assert_eq!(fit(&config, "fans", rainbow), rainbow);
-        let keyboard = fit(&config, "keyboard", rainbow);
-        assert_eq!(keyboard.effect, Effect::Static);
-        assert_eq!(
-            (keyboard.rgb, keyboard.brightness),
-            (rainbow.rgb, rainbow.brightness)
-        );
+        // The keyboard takes the options, the fans run the effect without them.
+        assert_eq!(fit(&config, "keyboard", rainbow), rainbow);
+        let plain = LightingState {
+            options: EffectOptions::DEFAULT,
+            ..rainbow
+        };
+        assert_eq!(fit(&config, "fans", rainbow), plain);
+        let strobing = LightingState {
+            effect: Effect::Strobing,
+            ..rainbow
+        };
+        let keyboard = LightingState {
+            effect: Effect::Static,
+            ..plain
+        };
+        assert_eq!(fit(&config, "keyboard", strobing), keyboard);
         assert_eq!(fit(&config, "unknown", rainbow), rainbow);
     }
 }

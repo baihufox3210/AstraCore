@@ -37,7 +37,15 @@ To release `X.Y.Z`:
 - Property tests for the IPC protocol, the HID descriptor parser and fan curves, and
   end-to-end tests of the fan-curve sysfs write path.
 
+- Keyboard effects: the Scope II RX now has `breathing`, `color_cycle`, `rainbow`,
+  `starry_night`, `reactive`, `ripple`, `quicksand`, `current` and `rain_drop` besides
+  `static`. `lighting set` and `lighting sync` take `--speed`, `--direction`, `--colors` and
+  `--random`; `lighting status --json` reports what each effect can be adjusted with. Once
+  such a setting is recorded, older versions cannot read the state file.
+
 ### Changed
+- A keyboard that follows Sync runs the Sync effect if it has it, instead of a static color.
+- A keyboard write succeeds only after the keyboard has confirmed it.
 - Fan curves and thermal protection share one fresh hwmon scan per interval.
 - Telemetry clients share an on-demand sample for up to 500 ms. NVML opens
   are retried with backoff when the driver is unavailable.

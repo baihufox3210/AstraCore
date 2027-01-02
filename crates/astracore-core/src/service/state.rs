@@ -5,7 +5,7 @@ use crate::util::invalid_data as invalid;
 use crate::{
     cpu_profile::{Custom, FanPresets, Mode},
     fan_map::{FanMap, FanRole},
-    lighting::{Effect, Request},
+    lighting::{Effect, EffectOptions, Request},
     persist,
 };
 use astracore_types::Rgb;
@@ -36,6 +36,9 @@ pub struct LightingState {
     pub calibrated: bool,
     #[serde(default)]
     pub effect: Effect,
+    /// Left out when nothing is set, so that older versions can read the file.
+    #[serde(default, skip_serializing_if = "EffectOptions::is_default")]
+    pub options: EffectOptions,
 }
 
 impl From<&Request<'_>> for LightingState {
@@ -45,6 +48,7 @@ impl From<&Request<'_>> for LightingState {
             brightness: request.brightness,
             calibrated: request.calibrated,
             effect: request.effect,
+            options: request.options,
         }
     }
 }
@@ -55,6 +59,7 @@ impl LightingState {
             .brightness(self.brightness)
             .calibrated(self.calibrated)
             .effect(self.effect)
+            .options(self.options)
     }
 }
 
@@ -314,6 +319,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lighting::Colors;
 
     #[test]
     fn moving_the_state_to_other_hardware_keeps_presets_and_drops_fan_knowledge() {
@@ -357,6 +363,7 @@ mod tests {
             brightness: 100,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
         };
         let blue = LightingState {
             rgb: [0, 0, 255],
@@ -434,6 +441,7 @@ mod tests {
             brightness: 100,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
         };
         let sync = LightingState {
             rgb: [0, 0, 255],
@@ -474,6 +482,7 @@ mod tests {
             brightness: 100,
             calibrated: true,
             effect: Effect::Static,
+            options: EffectOptions::DEFAULT,
         };
         let blue = LightingState {
             rgb: [0, 0, 255],
@@ -518,9 +527,27 @@ mod tests {
                 brightness: 50,
                 calibrated: true,
                 effect: Effect::Static,
+                options: EffectOptions::DEFAULT,
             },
         );
         use std::os::unix::fs::MetadataExt;
+        state.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path).unwrap().contains("options"),
+            "older versions refuse fields they do not know"
+        );
+        state.lighting.insert(
+            "keyboard".into(),
+            LightingState {
+                effect: Effect::Ripple,
+                options: EffectOptions {
+                    speed: Some(40),
+                    colors: Colors::new(&[[0, 0, 255]]).unwrap(),
+                    ..EffectOptions::DEFAULT
+                },
+                ..state.lighting["gpu"]
+            },
+        );
         state.save(&path).unwrap();
         let first = std::fs::metadata(&path).unwrap();
         state.save(&path).unwrap();
@@ -531,6 +558,8 @@ mod tests {
         let request = loaded.lighting["gpu"].request("gpu");
         assert_eq!((request.target(), request.rgb()), ("gpu", [255; 3]));
         assert_eq!(LightingState::from(&request), loaded.lighting["gpu"]);
+        let request = loaded.lighting["keyboard"].request("keyboard");
+        assert_eq!(LightingState::from(&request), state.lighting["keyboard"]);
         assert_eq!(loaded.profile, None, "older state files have no profile");
         state.profile = Some(ProfileState {
             mode: Mode::Silent,

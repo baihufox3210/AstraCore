@@ -1,14 +1,19 @@
 //! Descriptive target information for front ends: device kind, supported effects and
 //! readiness. Only sysfs metadata is read, and for the screen lianli-daemon is asked; no
 //! device node is opened and nothing is written.
-use super::{config::Device, runtime};
-use astracore_backends::ene_smbus;
+use super::{
+    config::Device,
+    options::{EffectOptions, OptionSupport},
+    runtime,
+};
+use astracore_backends::{ene_smbus, scope_keyboard};
 use serde::{Deserialize, Serialize};
 use std::{fmt, io, os::unix::fs::FileTypeExt, path::Path, str::FromStr};
 
-/// A lighting effect: a controller built-in hardware mode. The names and Aura IDs come from
-/// the effect table of ASUS's own HAL (`AacHal_x64_MbMgr.dll`); each
-/// effect stays experimental on a backend until it is confirmed on the hardware.
+/// A lighting effect: a controller built-in hardware mode. The names and Aura IDs up to
+/// `StarryNight` come from the effect table of ASUS's own HAL (`AacHal_x64_MbMgr.dll`); the
+/// others are effects that only the keyboard has. Each effect stays experimental on a backend
+/// until it is confirmed on the hardware.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
@@ -27,10 +32,17 @@ pub enum Effect {
     Wave,
     GlowingYoyo,
     StarryNight,
+    /// Keys light up when they are pressed.
+    Reactive,
+    /// Waves starting at each key pressed.
+    Ripple,
+    Quicksand,
+    Current,
+    RainDrop,
 }
 
 impl Effect {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 18] = [
         Self::Static,
         Self::Breathing,
         Self::Strobing,
@@ -44,6 +56,11 @@ impl Effect {
         Self::Wave,
         Self::GlowingYoyo,
         Self::StarryNight,
+        Self::Reactive,
+        Self::Ripple,
+        Self::Quicksand,
+        Self::Current,
+        Self::RainDrop,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -61,6 +78,11 @@ impl Effect {
             Self::Wave => "wave",
             Self::GlowingYoyo => "glowing_yoyo",
             Self::StarryNight => "starry_night",
+            Self::Reactive => "reactive",
+            Self::Ripple => "ripple",
+            Self::Quicksand => "quicksand",
+            Self::Current => "current",
+            Self::RainDrop => "rain_drop",
         }
     }
 
@@ -90,22 +112,41 @@ impl Effect {
         }
     }
 
-    /// The effect ID of the Aura HID `41 05` report (byte 8), from the HAL's effect table.
-    pub fn aura_id(self) -> u8 {
+    /// The keyboard's built-in mode for this effect, if it has one.
+    pub fn keyboard_mode(self) -> Option<scope_keyboard::Mode> {
+        use scope_keyboard::Mode;
         match self {
-            Self::Static => 1,
-            Self::Breathing => 2,
-            Self::Strobing => 3,
-            Self::ColorCycle => 4,
-            Self::Rainbow => 5,
-            Self::BreathRainbow => 6,
-            Self::RainbowComet => 7,
-            Self::Comet => 8,
-            Self::MovingFlash => 9,
-            Self::FlashAndDash => 10,
-            Self::Wave => 11,
-            Self::GlowingYoyo => 12,
-            Self::StarryNight => 13,
+            Self::Static => Some(Mode::Static),
+            Self::Breathing => Some(Mode::Breathing),
+            Self::ColorCycle => Some(Mode::ColorCycle),
+            Self::Rainbow => Some(Mode::Rainbow),
+            Self::StarryNight => Some(Mode::StarryNight),
+            Self::Reactive => Some(Mode::Reactive),
+            Self::Ripple => Some(Mode::Ripple),
+            Self::Quicksand => Some(Mode::Quicksand),
+            Self::Current => Some(Mode::Current),
+            Self::RainDrop => Some(Mode::RainDrop),
+            _ => None,
+        }
+    }
+
+    /// The effect ID of the Aura HID `41 05` report (byte 8), from the HAL's effect table.
+    pub fn aura_id(self) -> Option<u8> {
+        match self {
+            Self::Static => Some(1),
+            Self::Breathing => Some(2),
+            Self::Strobing => Some(3),
+            Self::ColorCycle => Some(4),
+            Self::Rainbow => Some(5),
+            Self::BreathRainbow => Some(6),
+            Self::RainbowComet => Some(7),
+            Self::Comet => Some(8),
+            Self::MovingFlash => Some(9),
+            Self::FlashAndDash => Some(10),
+            Self::Wave => Some(11),
+            Self::GlowingYoyo => Some(12),
+            Self::StarryNight => Some(13),
+            _ => None,
         }
     }
 }
@@ -134,10 +175,13 @@ impl FromStr for Effect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectInfo {
     pub effect: Effect,
     pub experimental: bool,
+    /// What can be adjusted besides color and brightness.
+    #[serde(default)]
+    pub options: OptionSupport,
 }
 
 /// Device category, for grouping in a user interface.
@@ -192,7 +236,7 @@ pub fn backend(device: &Device) -> &'static str {
 /// likely need the `41 23` / `41 28` reports, not implemented), so they are not offered.
 /// ENE GPU/DRAM controllers take the same seven as modes of register `0x8021`; the screen
 /// gets five from lianli-daemon's software modes; all confirmed on the hardware
-/// (2026-11-06). The keyboard only has Static.
+/// (2026-11-06). So are the ten effects of the keyboard (2027-01-02).
 pub fn effects(device: &Device) -> Vec<EffectInfo> {
     const SEVEN: [Effect; 7] = [
         Effect::Static,
@@ -202,6 +246,18 @@ pub fn effects(device: &Device) -> Vec<EffectInfo> {
         Effect::Rainbow,
         Effect::BreathRainbow,
         Effect::StarryNight,
+    ];
+    const KEYBOARD: [Effect; 10] = [
+        Effect::Static,
+        Effect::Breathing,
+        Effect::ColorCycle,
+        Effect::Rainbow,
+        Effect::StarryNight,
+        Effect::Reactive,
+        Effect::Ripple,
+        Effect::Quicksand,
+        Effect::Current,
+        Effect::RainDrop,
     ];
     let (list, confirmed): (Vec<Effect>, &[Effect]) = match device {
         Device::AuraArgb { .. } | Device::AuraBoard { .. } => (SEVEN.to_vec(), &SEVEN),
@@ -214,18 +270,67 @@ pub fn effects(device: &Device) -> Vec<EffectInfo> {
                 .collect(),
             &SEVEN,
         ),
-        Device::ScopeKeyboard { .. } => (vec![Effect::Static], &[Effect::Static]),
+        Device::ScopeKeyboard { .. } => (KEYBOARD.to_vec(), &KEYBOARD),
     };
     list.into_iter()
         .map(|effect| EffectInfo {
             effect,
             experimental: !confirmed.contains(&effect),
+            options: options(device, effect),
         })
         .collect()
 }
 
 pub fn supports(device: &Device, effect: Effect) -> bool {
     effects(device).iter().any(|info| info.effect == effect)
+}
+
+/// What can be adjusted about `effect` on this device. Only the keyboard has options so far;
+/// the other effects run at the pace of their controller.
+fn options(device: &Device, effect: Effect) -> OptionSupport {
+    match (device, effect.keyboard_mode()) {
+        (Device::ScopeKeyboard { .. }, Some(mode)) => OptionSupport {
+            default_speed: mode.has_speed().then_some(scope_keyboard::DEFAULT_SPEED),
+            directions: mode.directions().to_vec(),
+            extra_colors: (mode.max_colors() - 1) as u8,
+            random: mode.has_random(),
+        },
+        _ => OptionSupport::default(),
+    }
+}
+
+/// Refuse an effect, or options of it, that the device called `alias` does not have.
+pub fn check(
+    alias: &str,
+    device: &Device,
+    effect: Effect,
+    chosen: &EffectOptions,
+) -> io::Result<()> {
+    let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
+    if !supports(device, effect) {
+        let known: Vec<_> = effects(device)
+            .iter()
+            .map(|info| info.effect.as_str())
+            .collect();
+        return Err(unsupported(format!(
+            "{alias} does not support the {effect} effect; it has {}",
+            known.join(", ")
+        )));
+    }
+    options(device, effect)
+        .check(chosen)
+        .map_err(|reason| unsupported(format!("the {effect} effect of {alias} {reason}")))
+}
+
+/// What the device can show of a setting meant for several devices: an effect it lacks becomes
+/// static, and options it lacks are left out.
+pub fn fit(device: &Device, effect: Effect, chosen: EffectOptions) -> (Effect, EffectOptions) {
+    let effect = if supports(device, effect) {
+        effect
+    } else {
+        Effect::Static
+    };
+    (effect, options(device, effect).fit(chosen))
 }
 
 /// Whether a target can be written now.
@@ -301,9 +406,9 @@ mod tests {
     fn effects_follow_the_hal_table() {
         for (index, effect) in Effect::ALL.into_iter().enumerate() {
             assert_eq!(
-                usize::from(effect.aura_id()),
-                index + 1,
-                "IDs 1-13 in order"
+                effect.aura_id().map(usize::from),
+                (index < 13).then_some(index + 1),
+                "IDs 1-13 in order, then the effects of the keyboard"
             );
             assert_eq!(effect.as_str().parse::<Effect>().unwrap(), effect);
             let json = serde_json::to_string(&effect).unwrap();
@@ -334,6 +439,7 @@ mod tests {
         for info in effects(&gpu).into_iter().chain(effects(&argb)) {
             assert!(!info.experimental, "all confirmed");
             assert!(info.effect.ene_mode().is_some());
+            assert_eq!(info.options, OptionSupport::default());
         }
         let screen = Device::Screen {
             usb_id: "6-9.3".into(),
@@ -377,6 +483,72 @@ mod tests {
         assert_eq!(TargetKind::of(&keyboard), TargetKind::Keyboard);
         assert_eq!(backend(&keyboard), "scope_keyboard");
         assert_eq!(serde_json::to_value(TargetKind::Argb).unwrap(), "argb");
+    }
+
+    #[test]
+    fn keyboard_effects_say_what_can_be_adjusted() {
+        use astracore_types::Direction::{Down, Left, Right, Up};
+        let keyboard = Device::ScopeKeyboard {
+            physical_path: "usb-1".into(),
+        };
+        let listed: Vec<_> = effects(&keyboard)
+            .into_iter()
+            .map(|info| {
+                let options = info.options;
+                assert!(!info.experimental, "all confirmed");
+                assert!(info.effect.keyboard_mode().is_some());
+                assert_eq!(
+                    options.default_speed,
+                    (info.effect != Effect::Static).then_some(88)
+                );
+                (
+                    info.effect.as_str(),
+                    options.extra_colors,
+                    options.random,
+                    options.directions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("static", 0, false, vec![]),
+                ("breathing", 1, true, vec![]),
+                ("color_cycle", 0, false, vec![]),
+                ("rainbow", 6, false, vec![Left, Right, Up, Down]),
+                ("starry_night", 2, true, vec![]),
+                ("reactive", 1, true, vec![]),
+                ("ripple", 6, true, vec![]),
+                ("quicksand", 5, true, vec![Down, Up]),
+                ("current", 2, true, vec![]),
+                ("rain_drop", 2, true, vec![]),
+            ]
+        );
+
+        let fast = EffectOptions {
+            speed: Some(100),
+            ..EffectOptions::DEFAULT
+        };
+        check("kb", &keyboard, Effect::Ripple, &fast).unwrap();
+        let error = check("kb", &keyboard, Effect::Static, &fast).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "the static effect of kb has no adjustable speed"
+        );
+        let error = check("kb", &keyboard, Effect::Strobing, &EffectOptions::DEFAULT).unwrap_err();
+        assert!(error.to_string().contains("it has static, breathing,"));
+
+        assert_eq!(fit(&keyboard, Effect::Ripple, fast), (Effect::Ripple, fast));
+        assert_eq!(
+            fit(&keyboard, Effect::Strobing, fast),
+            (Effect::Static, EffectOptions::DEFAULT)
+        );
+        let gpu = ene("AUMA0-E6K5-0107");
+        assert_eq!(
+            fit(&gpu, Effect::Rainbow, fast),
+            (Effect::Rainbow, EffectOptions::DEFAULT)
+        );
     }
 
     #[test]
