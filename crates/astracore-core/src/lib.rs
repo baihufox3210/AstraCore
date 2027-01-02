@@ -10,6 +10,7 @@ mod persist;
 pub mod registry;
 pub mod service;
 pub mod telemetry;
+mod util;
 
 pub use detect::detect_capabilities;
 pub use registry::CapabilityRegistry;

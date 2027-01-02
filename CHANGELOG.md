@@ -84,6 +84,11 @@ To release `X.Y.Z`:
   block forever after about half an hour.
 - After a crash the fans are also released when their driver had loaded after `astrad`
   started: recorded firmware modes are now saved with the hardware fingerprint.
+- `astrad --release-fans` reported an output it could not read as absent and succeeded, which
+  left the fan at its last manual duty. Read errors are now retried and reported, and an
+  output whose duty cannot be read is still handed back.
+- Telemetry says so when NVML stops working, instead of showing no GPU, and opens it again.
+- Stopping `astrad` waits for a running fan detection to hand back the output it raised.
 - `astra-helper install` now creates the `astracore` group through sysusers; without it,
   installs made by the helper could not grant socket access to group members.
 

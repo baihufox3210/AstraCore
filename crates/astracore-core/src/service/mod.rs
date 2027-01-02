@@ -69,10 +69,6 @@ pub fn moved_config(old: &Path, new: &Path) -> bool {
 }
 pub const DEFAULT_GROUP: &str = "astracore";
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

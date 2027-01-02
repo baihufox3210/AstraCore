@@ -9,7 +9,7 @@ use astracore_backends::fan_hwmon;
 use astracore_core::{
     cpu_profile::FanPlan,
     fan_curve::{
-        CurveController, FanCurve, GuardAction, HwmonPwm, HwmonTemperature, PwmOutput,
+        CurveController, FanCurve, GuardAction, HwmonPwm, HwmonTemperature,
         THERMAL_RELEASE_CELSIUS, TemperatureSnapshot, ThermalGuard,
     },
     service::ipc::{FanState, FanStatus},
@@ -113,13 +113,13 @@ impl Daemon {
 
     /// Try again to hand back every output whose release failed, holding it at full speed
     /// until that succeeds.
-    fn retry_releases(&self) {
+    pub(crate) fn retry_releases(&self) {
         let channels: Vec<_> = lock(&self.fan_release_pending).keys().copied().collect();
         for channel in channels {
             let result = release_or_hold(
                 channel,
                 &mut |channel| self.release_channel(channel),
-                &mut hold_full_speed,
+                &mut |channel| hold_full_speed(Path::new(sysfs::HWMON), channel),
             );
             self.track_release(channel, &result);
         }
@@ -128,8 +128,7 @@ impl Daemon {
 
 /// Run an output that is still under manual control at full speed. One the firmware already
 /// controls is left alone.
-fn hold_full_speed(channel: u8) -> io::Result<()> {
-    let root = Path::new(sysfs::HWMON);
+fn hold_full_speed(root: &Path, channel: u8) -> io::Result<()> {
     if fan_hwmon::current_enable(root, channel)? == 1 {
         fan_hwmon::set_manual(root, channel, 100)?;
     }
@@ -446,17 +445,26 @@ fn release_with_retry(
 /// still under manual control; used after the daemon exits for any reason. A channel the
 /// machine no longer has is skipped, not an error.
 pub fn release_all(recorded: &BTreeMap<u8, u8>) -> io::Result<()> {
+    release_all_in(Path::new(sysfs::HWMON), recorded, &mut || {
+        std::thread::sleep(RELEASE_RETRY);
+    })
+}
+
+fn release_all_in(
+    root: &Path,
+    recorded: &BTreeMap<u8, u8>,
+    wait: &mut impl FnMut(),
+) -> io::Result<()> {
     let mut failures = Vec::new();
     for (&channel, &mode) in recorded {
-        let root = Path::new(sysfs::HWMON);
         if fan_hwmon::current_enable(root, channel).is_ok_and(|current| current != 1) {
             continue;
         }
         let result = release_with_retry(
             channel,
-            &mut |channel| HwmonPwm::with_firmware_enable(channel, Some(mode))?.release(),
-            &mut hold_full_speed,
-            &mut || std::thread::sleep(RELEASE_RETRY),
+            &mut |channel| fan_hwmon::restore_firmware_auto(root, channel, Some(mode)),
+            &mut |channel| hold_full_speed(root, channel),
+            wait,
         );
         match result {
             Ok(()) => eprintln!("fans: pwm{channel} returned to firmware control"),
@@ -829,6 +837,46 @@ mod tests {
         ));
         daemon.track_release(2, &Ok(()));
         assert!(daemon.fan_statuses().is_empty());
+    }
+
+    #[test]
+    fn the_stop_hook_never_reports_an_unreadable_output_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let fan = dir.path().join("hwmon0");
+        fs::create_dir(&fan).unwrap();
+        fs::write(fan.join("name"), "nct6799").unwrap();
+        for pwm in 1..=4 {
+            fs::write(fan.join(format!("pwm{pwm}")), "100").unwrap();
+            fs::write(fan.join(format!("pwm{pwm}_enable")), "1").unwrap();
+        }
+        let mode = |pwm: u8| fs::read_to_string(fan.join(format!("pwm{pwm}_enable"))).unwrap();
+        // 1: as it should be. 2: its duty cannot be read, which releasing does not need.
+        // 3: nothing of its mode works. 4: already released. 9: not on this chip.
+        fs::write(fan.join("pwm2"), "").unwrap();
+        fs::remove_file(fan.join("pwm3_enable")).unwrap();
+        fs::create_dir(fan.join("pwm3_enable")).unwrap();
+        fs::write(fan.join("pwm4_enable"), "2").unwrap();
+        let recorded = [1, 2, 3, 4, 9].map(|pwm| (pwm, 5)).into();
+        let mut waits = 0;
+        let error = release_all_in(dir.path(), &recorded, &mut || waits += 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pwm3") && !error.contains("pwm9"), "{error}");
+        assert!(!error.contains("pwm2"), "{error}");
+        assert_eq!(
+            (mode(1), mode(2), mode(4)),
+            ("5".into(), "5".into(), "2".into())
+        );
+        // Both pwm3 and pwm9 were tried again: a driver may just be loading.
+        assert_eq!(waits, 2 * (RELEASE_ATTEMPTS - 1));
+
+        // Which of two chips is meant is unknown, so nothing was released.
+        let second = dir.path().join("hwmon1");
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("name"), "it8688").unwrap();
+        fs::write(fan.join("pwm1_enable"), "1").unwrap();
+        assert!(release_all_in(dir.path(), &[(1, 5)].into(), &mut || {}).is_err());
+        assert_eq!(mode(1), "1");
     }
 
     #[test]

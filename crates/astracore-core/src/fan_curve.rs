@@ -1,4 +1,5 @@
 //! Temperature-driven fan curves with fail-safe release to firmware control.
+use crate::util::invalid_data as invalid;
 use astracore_backends::fan_hwmon;
 use astracore_discovery::{hwmon, sysfs};
 pub use astracore_hal::{PwmOutput, TemperatureSensor};
@@ -26,10 +27,6 @@ pub const THERMAL_RELEASE_CELSIUS: f64 = 90.0;
 pub const THERMAL_RESUME_CELSIUS: f64 = 80.0;
 /// Readings outside this range are treated as sensor faults.
 const PLAUSIBLE_CELSIUS: std::ops::RangeInclusive<f64> = -20.0..=150.0;
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
 
 /// One hwmon temperature identified by chip name and sensor label, e.g. `k10temp` / `Tctl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

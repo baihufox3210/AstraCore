@@ -5,6 +5,7 @@
 //! one, but never carries curve points itself. A missing preset leaves the default
 //! curves (normally none, i.e. firmware control) in place.
 use crate::fan_curve::FanCurve;
+use crate::util::invalid_input as invalid;
 pub use astracore_backends::cpu_pstate::{self, Epp, Governor, Settings};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, io, str::FromStr};
@@ -78,10 +79,6 @@ impl FromStr for Mode {
                 ))
             })
     }
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 /// The user's custom mode. `fan_preset: None` keeps the default curves.

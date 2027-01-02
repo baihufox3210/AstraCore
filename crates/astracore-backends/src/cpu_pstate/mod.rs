@@ -251,13 +251,18 @@ fn parse_cpus(text: &str) -> Vec<u32> {
         .collect()
 }
 
-fn read_policy(io: &impl Attrs, path: &Path, policy: u32) -> io::Result<PolicyState> {
+fn read_policy(
+    io: &impl Attrs,
+    path: &Path,
+    policy: u32,
+    cpus: Vec<u32>,
+) -> io::Result<PolicyState> {
     let attr = |name: &str| io.read(&path.join(name));
     let words = |text: String| text.split_whitespace().map(str::to_owned).collect();
     Ok(PolicyState {
         policy,
         path: path.to_path_buf(),
-        cpus: parse_cpus(&attr("affected_cpus")?),
+        cpus,
         driver: attr("scaling_driver")?,
         governor: attr("scaling_governor")?,
         epp: attr("energy_performance_preference")?,
@@ -296,12 +301,12 @@ fn inspect_with(io: &impl Attrs, root: &Path) -> io::Result<CpuState> {
                     continue;
                 };
                 // Offline policies have no scaling attributes and no affected CPUs.
-                if optional(io, &entry.path().join("affected_cpus"))?
-                    .is_none_or(|cpus| parse_cpus(&cpus).is_empty())
-                {
+                let cpus = optional(io, &entry.path().join("affected_cpus"))?
+                    .map_or_else(Vec::new, |cpus| parse_cpus(&cpus));
+                if cpus.is_empty() {
                     continue;
                 }
-                policies.push(read_policy(io, &entry.path(), number)?);
+                policies.push(read_policy(io, &entry.path(), number, cpus)?);
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

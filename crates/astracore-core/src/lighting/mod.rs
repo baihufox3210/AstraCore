@@ -25,9 +25,10 @@ pub use config::{Config, Device, Store, Target};
 pub use info::{Availability, Effect, EffectInfo, TargetKind};
 pub use runtime::{InterfaceKind, NativeInterface, discover_interfaces};
 
+use crate::util::invalid_data as invalid;
 use astracore_types::Rgb;
 use color::corrected;
-use config::{invalid, neutral};
+use config::neutral;
 use std::io;
 
 /// Target selector matching every configured alias.
@@ -105,43 +106,64 @@ impl PlannedTarget {
 
 /// Validate all selected bindings before any writes.
 pub fn plan(config: &Config, request: &Request) -> io::Result<Vec<PlannedTarget>> {
-    config.validate(&config::host()?, false)?;
-    if request.brightness > 100 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "brightness must be 0..100",
-        ));
-    }
-    let selected = |alias: &str| request.target == ALL || alias == request.target;
-    if request.target != ALL && !config.targets.contains_key(request.target) {
-        return Err(invalid(format!("unknown target: {}", request.target)));
-    }
-    config
-        .targets
-        .iter()
-        .filter(|(alias, _)| selected(alias))
-        .map(|(alias, configured)| {
-            if !info::supports(&configured.device, request.effect) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{alias} does not support the {} effect", request.effect),
-                ));
-            }
-            let gains = if request.calibrated {
-                configured.white_balance
-            } else {
-                neutral()
-            };
-            Ok(PlannedTarget {
-                alias: alias.clone(),
-                device: configured.device.clone(),
-                endpoint: runtime::resolve(&configured.device)?,
-                output: corrected(request.rgb, gains, request.brightness),
-                effect: request.effect,
-                brightness: request.brightness,
-            })
+    Planner::new(config)?.plan(request)
+}
+
+/// Plans several requests for one configuration, as [`plan`] does for one. The configuration
+/// is validated and the HID devices are listed only once, so keep it no longer than it takes
+/// to answer one client.
+pub struct Planner<'a> {
+    config: &'a Config,
+    devices: runtime::HidDevices,
+}
+
+impl<'a> Planner<'a> {
+    pub fn new(config: &'a Config) -> io::Result<Self> {
+        config.validate(&config::host()?, false)?;
+        Ok(Self {
+            config,
+            devices: runtime::HidDevices::default(),
         })
-        .collect()
+    }
+
+    pub fn plan(&self, request: &Request) -> io::Result<Vec<PlannedTarget>> {
+        if request.brightness > 100 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "brightness must be 0..100",
+            ));
+        }
+        let targets = &self.config.targets;
+        let selected = |alias: &str| request.target == ALL || alias == request.target;
+        if request.target != ALL && !targets.contains_key(request.target) {
+            return Err(invalid(format!("unknown target: {}", request.target)));
+        }
+        targets
+            .iter()
+            .filter(|(alias, _)| selected(alias))
+            .map(|(alias, configured)| {
+                if !info::supports(&configured.device, request.effect) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{alias} does not support the {} effect", request.effect),
+                    ));
+                }
+                let gains = if request.calibrated {
+                    configured.white_balance
+                } else {
+                    neutral()
+                };
+                Ok(PlannedTarget {
+                    alias: alias.clone(),
+                    device: configured.device.clone(),
+                    endpoint: runtime::resolve_among(&configured.device, &self.devices)?,
+                    output: corrected(request.rgb, gains, request.brightness),
+                    effect: request.effect,
+                    brightness: request.brightness,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Per-device results retain io::Error for application-specific handling.

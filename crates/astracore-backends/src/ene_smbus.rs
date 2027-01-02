@@ -4,6 +4,47 @@ use astracore_types::Rgb;
 use serde::Serialize;
 use std::{fs, io, os::fd::AsRawFd, path::Path};
 
+/// Requests and values of `linux/i2c-dev.h` and `linux/i2c.h`.
+mod i2c {
+    /// Select the 7-bit address (`I2C_SLAVE`).
+    pub const SET_ADDRESS: libc::Ioctl = 0x0703;
+    /// Read the adapter's functionality bits (`I2C_FUNCS`).
+    pub const GET_FUNCTIONS: libc::Ioctl = 0x0705;
+    /// One SMBus transfer (`I2C_SMBUS`).
+    pub const TRANSFER: libc::Ioctl = 0x0720;
+
+    pub const FUNC_READ_BYTE_DATA: libc::c_ulong = 0x0008_0000;
+    pub const FUNC_WRITE_BYTE_DATA: libc::c_ulong = 0x0010_0000;
+    pub const FUNC_WRITE_WORD_DATA: libc::c_ulong = 0x0040_0000;
+
+    /// Transfer sizes (`I2C_SMBUS_BYTE_DATA`, `I2C_SMBUS_WORD_DATA`).
+    pub const BYTE_DATA: u32 = 2;
+    pub const WORD_DATA: u32 = 3;
+}
+
+/// SMBus commands of the controller. Its registers are reached through a pointer: the
+/// register number goes to `SELECT`, then its value through the other two.
+const COMMAND_SELECT: u8 = 0x00;
+const COMMAND_WRITE: u8 = 0x01;
+const COMMAND_READ: u8 = 0x81;
+/// 16 commands from here read back their own index, which identifies an ENE controller.
+const COMMAND_SIGNATURE: u8 = 0xa0;
+
+/// Registers. The firmware name has 16 bytes; the color buffers hold red, blue, green for
+/// each LED, and their place and that of the LED count depend on the firmware.
+const FIRMWARE_NAME: u16 = 0x1000;
+const LED_COUNT_MEMORY: u16 = 0x1c02;
+const LED_COUNT_GRAPHICS: u16 = 0x1c03;
+const DIRECT_COLORS_V1: u16 = 0x8000;
+const EFFECT_COLORS_V1: u16 = 0x8010;
+const DIRECT_COLORS_V2: u16 = 0x8100;
+const EFFECT_COLORS_V2: u16 = 0x8160;
+/// 1 while the host drives the LEDs directly instead of an effect.
+const DIRECT: u16 = 0x8020;
+const MODE: u16 = 0x8021;
+/// Writing 1 makes the controller show the new mode and colors, without saving them.
+const APPLY: u16 = 0x80a0;
+
 /// Largest LED count of any supported firmware profile.
 pub const MAX_LED_COUNT: u8 = 64;
 
@@ -39,11 +80,12 @@ pub fn class(version: &str) -> Option<Class> {
     }
 }
 
+/// Effect color register, LED count register and largest LED count.
 fn profile(version: &str) -> io::Result<(u16, u16, u8)> {
     match version {
-        "DIMM_LED-0102" | "DIMM_LED-0103" => Ok((0x8010, 0x1c02, 5)),
-        "AUDA0-E6K5-0101" => Ok((0x8160, 0x1c02, 32)),
-        "AUMA0-E6K5-0107" => Ok((0x8160, 0x1c03, MAX_LED_COUNT)),
+        "DIMM_LED-0102" | "DIMM_LED-0103" => Ok((EFFECT_COLORS_V1, LED_COUNT_MEMORY, 5)),
+        "AUDA0-E6K5-0101" => Ok((EFFECT_COLORS_V2, LED_COUNT_MEMORY, 32)),
+        "AUMA0-E6K5-0107" => Ok((EFFECT_COLORS_V2, LED_COUNT_GRAPHICS, MAX_LED_COUNT)),
         _ => Err(invalid(
             "unrecognized ENE firmware; no lighting writes permitted",
         )),
@@ -82,16 +124,24 @@ impl Bus {
         }
         let mut functions: libc::c_ulong = 0;
         // SAFETY: I2C_FUNCS fills an unsigned long at this valid writable pointer.
-        if unsafe { libc::ioctl(file.as_raw_fd(), 0x0705, &mut functions) } < 0 {
+        if unsafe { libc::ioctl(file.as_raw_fd(), i2c::GET_FUNCTIONS, &mut functions) } < 0 {
             return Err(io::Error::last_os_error());
         }
         // SMBus read/write byte-data and write word-data are required by ENE.
-        let required = 0x0008_0000 | 0x0010_0000 | 0x0040_0000;
+        let required =
+            i2c::FUNC_READ_BYTE_DATA | i2c::FUNC_WRITE_BYTE_DATA | i2c::FUNC_WRITE_WORD_DATA;
         if functions & required != required {
             return Err(invalid("adapter lacks required SMBus operations"));
         }
         // SAFETY: I2C_SLAVE takes a scalar 7-bit address. FORCE is deliberately not used.
-        if unsafe { libc::ioctl(file.as_raw_fd(), 0x0703, libc::c_ulong::from(address)) } < 0 {
+        if unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                i2c::SET_ADDRESS,
+                libc::c_ulong::from(address),
+            )
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(file))
@@ -100,7 +150,7 @@ impl Bus {
     #[allow(unsafe_code)]
     fn transfer(&self, read: bool, command: u8, size: u32, word: u16) -> io::Result<u8> {
         let mut data = SmbusData { block: [0; 34] };
-        if size == 3 {
+        if size == i2c::WORD_DATA {
             data.word = word;
         } else {
             data.byte = word as u8;
@@ -113,7 +163,7 @@ impl Bus {
         };
         // SAFETY: these repr(C) layouts match linux/i2c-dev.h and linux/i2c.h.
         // The initialized data union and request live through the synchronous ioctl.
-        if unsafe { libc::ioctl(self.0.as_raw_fd(), 0x0720, &mut request) } < 0 {
+        if unsafe { libc::ioctl(self.0.as_raw_fd(), i2c::TRANSFER, &mut request) } < 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: byte is initialized, including for a byte-data read returned by the kernel.
@@ -121,19 +171,21 @@ impl Bus {
     }
 
     fn read_byte(&self, register: u8) -> io::Result<u8> {
-        self.transfer(true, register, 2, 0)
+        self.transfer(true, register, i2c::BYTE_DATA, 0)
     }
     fn select(&self, register: u16) -> io::Result<()> {
-        self.transfer(false, 0, 3, register.swap_bytes())
+        let pointer = register.swap_bytes();
+        self.transfer(false, COMMAND_SELECT, i2c::WORD_DATA, pointer)
             .map(|_| ())
     }
     fn read_register(&self, register: u16) -> io::Result<u8> {
         self.select(register)?;
-        self.read_byte(0x81)
+        self.read_byte(COMMAND_READ)
     }
     fn write_register(&self, register: u16, value: u8) -> io::Result<()> {
         self.select(register)?;
-        self.transfer(false, 1, 2, u16::from(value)).map(|_| ())
+        self.transfer(false, COMMAND_WRITE, i2c::BYTE_DATA, u16::from(value))
+            .map(|_| ())
     }
 
     fn identify(&self, bus: u32, address: u8) -> io::Result<EneInfo> {
@@ -154,13 +206,13 @@ fn identify_with(
 ) -> io::Result<EneInfo> {
     // This signature test uses only SMBus byte-data reads, before ENE pointer writes.
     for index in 0..16 {
-        if read_byte(0xa0 + index)? != index {
+        if read_byte(COMMAND_SIGNATURE + index)? != index {
             return Err(invalid("ENE register signature mismatch"));
         }
     }
     let mut name = [0; 16];
     for (index, byte) in name.iter_mut().enumerate() {
-        *byte = read_register(0x1000 + index as u16)?;
+        *byte = read_register(FIRMWARE_NAME + index as u16)?;
     }
     let end = name
         .iter()
@@ -218,13 +270,13 @@ fn read_colors(
 pub fn read_state(bus: u32, address: u8) -> io::Result<EneColorState> {
     let adapter = Bus::open(bus, address)?;
     let device = adapter.identify(bus, address)?;
-    let direct = adapter.read_register(0x8020)?;
-    let mode = adapter.read_register(0x8021)?;
+    let direct = adapter.read_register(DIRECT)?;
+    let mode = adapter.read_register(MODE)?;
     let color_register = if direct != 0 {
-        if device.effect_register == 0x8160 {
-            0x8100
+        if device.effect_register == EFFECT_COLORS_V2 {
+            DIRECT_COLORS_V2
         } else {
-            0x8000
+            DIRECT_COLORS_V1
         }
     } else {
         device.effect_register
@@ -257,7 +309,7 @@ fn effect_plan(info: &EneInfo, mode: u8, rgb: Rgb) -> Vec<(u16, u8)> {
             writes.push((info.effect_register + index * 3 + component as u16, value));
         }
     }
-    writes.extend([(0x8020, 0), (0x8021, mode), (0x80a0, 1)]);
+    writes.extend([(DIRECT, 0), (MODE, mode), (APPLY, 1)]);
     writes
 }
 

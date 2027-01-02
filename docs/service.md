@@ -172,7 +172,7 @@ machine of cooling:
 | Follows `k10temp/Tctl` only | Another sensor could stay cold (an unconnected input reads a constant low value) and pin a fan at its minimum |
 | Duty 30-100%, at least two points, at most 16, ending at 100% | The existing curve rules, plus a size limit |
 | Reaches 100% by 85 °C | The existing rule only required the last point to be 100%, which could sit at 150 °C |
-| Only PWM outputs of fan headers named by the board profile | Pumps are excluded and an unknown board gets no editing at all, because pumps could not be told apart |
+| Only PWM outputs known to be fans, from the board profile or confirmed by the user (see Roles below) | Pumps are excluded, and an output nobody has identified could be one |
 | At most 16 saved presets | Bounds the state file |
 | One curve per PWM output | `pwm2` drives CPU_OPT and CHA_FAN3 together, so a curve on it moves both |
 
@@ -228,13 +228,14 @@ not touched by detection, profile changes, upgrades or `pacman -R` (which keeps 
 directory), and come back at every boot.
 
 **Reset to the system defaults.** `astra fans reset [--everything] [--execute]` deletes every
-saved preset, clears a custom profile's reference to one, and hands the fans back to firmware
-control at once. `--everything` also forgets the detection result and confirmed roles. The
-configuration file and board profiles are not touched.
+saved preset and clears a custom profile's reference to one. Outputs with a curve in
+`astrad.json` go on with that; the others are handed back to firmware control at once.
+`--everything` also forgets the detection result and confirmed roles. The configuration file
+and board profiles are not touched.
 
 ```bash
 astra fans detect --execute      # background; follow it in `astra fans presets`
 astra fans role 4 fan            # confirm what is connected (unknown boards)
-astra fans reset --execute       # back to firmware control, saved presets deleted
+astra fans reset --execute       # saved presets deleted, back to astrad.json or the firmware
 astrad --no-board-profile        # diagnostic: behave as on an unknown board
 ```

@@ -16,6 +16,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{Mutex, MutexGuard, atomic::AtomicBool},
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -50,6 +51,8 @@ pub struct Daemon {
     /// The fan loop has stopped driving curves because of `probing`.
     pub(crate) loop_paused: AtomicBool,
     pub(crate) detect: Mutex<FanDetection>,
+    /// The detection started last, for the shutdown to wait for.
+    pub(crate) detection: Mutex<Option<JoinHandle<()>>>,
     /// Telemetry counters, the NVML session and headers seen spinning. Held for a whole
     /// sample; `board` and `sample` are what other operations need of it.
     pub(crate) sampler: Mutex<Sampler>,
@@ -62,6 +65,11 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A request that cannot be carried out as it is.
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 /// Resolve a group name from /etc/group.
@@ -122,6 +130,7 @@ impl Daemon {
             probing: AtomicBool::new(false),
             loop_paused: AtomicBool::new(false),
             detect: Mutex::new(FanDetection::idle()),
+            detection: Mutex::new(None),
             board: sampler.profile().cloned(),
             sample: sampler.invalidator(),
             sampler: Mutex::new(sampler),

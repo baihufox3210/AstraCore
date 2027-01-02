@@ -1,6 +1,7 @@
 //! What astrad records in its state file to restore at boot: the CPU profile, lighting,
 //! fan presets and the fan knowledge bound to this machine.
-use super::{config::schema_v1, invalid, moved_config};
+use super::{config::schema_v1, moved_config};
+use crate::util::invalid_data as invalid;
 use crate::{
     cpu_profile::{Custom, FanPresets, Mode},
     fan_map::{FanMap, FanRole},

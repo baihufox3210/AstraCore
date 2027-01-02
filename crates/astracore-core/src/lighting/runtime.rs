@@ -1,15 +1,13 @@
 //! Native device discovery, resolution and dispatch. Add backend-specific handling here.
-use super::{
-    config::{Device, invalid},
-    info::Effect,
-};
+use super::{config::Device, info::Effect};
+use crate::util::invalid_data as invalid;
 use astracore_backends::{
     aura_hid, ene_smbus, ene_smbus::ExpectedIdentity, lianli_ipc, lianli_screen, scope_keyboard,
 };
 use astracore_discovery::{hid, sysfs, usb};
 use astracore_types::{DiscoveryReport, HidDevice, Rgb, UsbId, merge_warnings};
 use serde::Serialize;
-use std::{io, path::Path};
+use std::{cell::OnceCell, io, path::Path};
 
 /// Native lighting interface families that AstraCore can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -89,16 +87,33 @@ pub fn discover_interfaces() -> io::Result<DiscoveryReport<NativeInterface>> {
     })
 }
 
+/// The HID devices present, listed when they are first needed. A failed scan is not kept.
+#[derive(Default)]
+pub struct HidDevices(OnceCell<Vec<HidDevice>>);
+
+impl HidDevices {
+    fn get(&self, scan: impl FnOnce() -> io::Result<Vec<HidDevice>>) -> io::Result<&[HidDevice]> {
+        if self.0.get().is_none() {
+            let _ = self.0.set(scan()?);
+        }
+        Ok(self.0.get().map_or(&[], Vec::as_slice))
+    }
+}
+
 /// Exactly one validated HID interface of `kind` at a stable physical path.
-fn find_hid(physical_path: &str, kind: InterfaceKind) -> io::Result<HidDevice> {
+fn find_hid(
+    physical_path: &str,
+    kind: InterfaceKind,
+    devices: &HidDevices,
+) -> io::Result<HidDevice> {
     let mut matches = Vec::new();
-    for device in hid::discover(sysfs::HID)?.devices {
+    for device in devices.get(|| Ok(hid::discover(sysfs::HID)?.devices))? {
         if !device.is(kind.usb_id())
             || hid::physical_path(sysfs::HID, &device.device_id)? != physical_path
         {
             continue;
         }
-        kind.inspect_hid(&device)?;
+        kind.inspect_hid(device)?;
         matches.push(device);
     }
     if matches.len() != 1 {
@@ -107,7 +122,7 @@ fn find_hid(physical_path: &str, kind: InterfaceKind) -> io::Result<HidDevice> {
             matches.len()
         )));
     }
-    Ok(matches.remove(0))
+    Ok(matches.remove(0).clone())
 }
 
 pub enum Endpoint {
@@ -117,13 +132,19 @@ pub enum Endpoint {
 }
 
 pub fn resolve(device: &Device) -> io::Result<Endpoint> {
+    resolve_among(device, &HidDevices::default())
+}
+
+/// As [`resolve`], for several devices at the same time.
+pub fn resolve_among(device: &Device, devices: &HidDevices) -> io::Result<Endpoint> {
     match device {
         Device::AuraArgb { physical_path, .. } | Device::AuraBoard { physical_path, .. } => Ok(
-            Endpoint::Hid(find_hid(physical_path, InterfaceKind::AuraHid)?),
+            Endpoint::Hid(find_hid(physical_path, InterfaceKind::AuraHid, devices)?),
         ),
         Device::ScopeKeyboard { physical_path } => Ok(Endpoint::Hid(find_hid(
             physical_path,
             InterfaceKind::ScopeKeyboard,
+            devices,
         )?)),
         Device::Ene {
             adapter_name,
@@ -204,5 +225,18 @@ pub fn apply(
             lianli_ipc::set_effect_brightness(daemon_socket, usb_id, mode, rgb, brightness)
         }
         _ => Err(invalid("resolved backend mismatch")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_devices_are_listed_once_but_a_failed_scan_is_repeated() {
+        let devices = HidDevices::default();
+        assert!(devices.get(|| Err(io::Error::other("busy"))).is_err());
+        assert!(devices.get(|| Ok(Vec::new())).unwrap().is_empty());
+        assert!(devices.get(|| panic!("listed again")).unwrap().is_empty());
     }
 }
