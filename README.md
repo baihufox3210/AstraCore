@@ -38,6 +38,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
+CI (`.github/workflows/ci.yml`) checks formatting, clippy without warnings and the tests on
+every pull request and on `main`. The tests need no particular hardware and write none.
+
 Discovery and descriptor inspection are read-only. The `lighting raw-output`
 research command can write an explicit vendor payload only with `--execute`.
 The vendor color protocol has not been verified.
@@ -446,8 +449,8 @@ recorded profile unchanged.
 which replace configuration presets of the same name. A profile whose preset is not defined uses the
 default `fan_curves`, which are empty by default, so fans stay under firmware
 control; `profile list` and the status `fan` object say so explicitly (`firmware:
-true` and a `note`). Switching presets first returns every running channel to
-firmware, then starts the new set. On stop or crash, `--release-fans` releases every
+true` and a `note`). Switching presets passes a channel that both sets
+drive directly to its new curve; channels the new set leaves out return to firmware. On stop or crash, `--release-fans` releases every
 channel of the default curves and all presets.
 
 ```json

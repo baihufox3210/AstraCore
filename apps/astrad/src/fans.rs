@@ -152,12 +152,59 @@ fn publish(daemon: &Daemon, statuses: Vec<FanStatus>) {
     *daemon.fans.lock().unwrap_or_else(|p| p.into_inner()) = statuses;
 }
 
-/// Build controllers for one curve set and publish their initial status.
-fn start(daemon: &Daemon, curves: &[FanCurve]) -> Vec<Option<Controller>> {
+/// Replace the `running` controllers (by channel) with one per curve. A channel in both sets
+/// passes straight to its new controller without going back to firmware, whose own duty
+/// would be audible for a moment. One the new set leaves out, or whose new controller cannot
+/// be created, is released.
+fn hand_over<C>(
+    running: BTreeMap<u8, C>,
+    curves: &[FanCurve],
+    mut create: impl FnMut(&FanCurve) -> io::Result<C>,
+    mut release: impl FnMut(C, String),
+) -> Vec<io::Result<C>> {
+    let (mut kept, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) = running
+        .into_iter()
+        .partition(|(channel, _)| curves.iter().any(|curve| curve.channel == *channel));
+    for controller in dropped.into_values() {
+        release(controller, "fan preset changed".to_owned());
+    }
+    curves
+        .iter()
+        .map(|curve| {
+            let previous = kept.remove(&curve.channel);
+            create(curve).inspect_err(|error| {
+                if let Some(previous) = previous {
+                    release(previous, format!("the new curve cannot run: {error}"));
+                }
+            })
+        })
+        .collect()
+}
+
+/// Build controllers for one curve set, taking over from `running`, and publish their
+/// initial status. A new controller sets its duty at its first tick.
+fn start(
+    daemon: &Daemon,
+    curves: &[FanCurve],
+    running: Vec<Option<Controller>>,
+) -> Vec<Option<Controller>> {
+    let running = running
+        .into_iter()
+        .flatten()
+        .map(|controller| (controller.curve().channel, controller))
+        .collect();
+    let started = hand_over(
+        running,
+        curves,
+        |curve| controller(daemon, curve),
+        |mut controller, reason| {
+            release(daemon, &mut controller, reason);
+        },
+    );
     let mut controllers = Vec::new();
     let mut statuses = Vec::new();
-    for curve in curves {
-        let (controller, state) = match controller(daemon, curve) {
+    for (curve, result) in curves.iter().zip(started) {
+        let (controller, state) = match result {
             Ok(controller) => (Some(controller), FanState::Starting),
             Err(error) => (
                 None,
@@ -202,15 +249,15 @@ fn stop(daemon: &Daemon, controllers: &mut [Option<Controller>], reason: &str) {
 }
 
 /// Drive the selected curve set. When a profile or a saved preset selects another set,
-/// every running channel is first returned to firmware, then the new set starts. A
-/// channel released after an error stays released until the selection changes or the
+/// channels in both pass directly to their new curve, and the others are returned to
+/// firmware. A channel released after an error stays released until the selection changes or the
 /// daemon restarts. The thermal guard is the exception: it resumes the curves itself once
 /// the CPU has cooled down.
 pub fn run(daemon: &Daemon) {
     let (mut generation, plan) = daemon.fan_plan();
     let mut curves = plan.curves;
     let mut guard = ThermalGuard::default();
-    let mut controllers = start(daemon, &curves);
+    let mut controllers = start(daemon, &curves, Vec::new());
     let interval = Duration::from_millis(daemon.config.fan_interval_ms);
     let thermal_reason = format!("CPU above {THERMAL_RELEASE_CELSIUS} °C: firmware control");
     let mut paused = false;
@@ -241,19 +288,18 @@ pub fn run(daemon: &Daemon) {
             controllers = if guard.held() {
                 Vec::new()
             } else {
-                start(daemon, &curves)
+                start(daemon, &curves, Vec::new())
             };
         }
         let (current, plan) = daemon.fan_plan();
         if current != generation {
-            stop(daemon, &mut controllers, "fan preset changed");
             generation = current;
             curves = plan.curves;
             if guard.held() {
-                controllers = Vec::new();
+                // Every channel was released when the guard took hold.
                 publish_released(daemon, &curves, &thermal_reason);
             } else {
-                controllers = start(daemon, &curves);
+                controllers = start(daemon, &curves, std::mem::take(&mut controllers));
             }
         }
         if !curves.is_empty() {
@@ -266,7 +312,7 @@ pub fn run(daemon: &Daemon) {
                 }
                 GuardAction::Resume => {
                     eprintln!("fans: CPU cooled down, curves resumed");
-                    controllers = start(daemon, &curves);
+                    controllers = start(daemon, &curves, Vec::new());
                 }
                 GuardAction::None => {}
             }
@@ -362,6 +408,37 @@ pub fn release_all(channels: &[u8], recorded: &BTreeMap<u8, u8>) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preset_change_releases_only_the_channels_it_leaves_out() {
+        let curves: Vec<FanCurve> = [2, 4, 5]
+            .map(|channel| {
+                serde_json::from_value(serde_json::json!({
+                    "channel": channel, "sensor": {"chip": "k10temp", "label": "Tctl"},
+                    "points": [{"celsius": 40.0, "percent": 30}, {"celsius": 80.0, "percent": 100}]
+                }))
+                .unwrap()
+            })
+            .into();
+        let running = [(2, "old 2"), (3, "old 3"), (4, "old 4")].into();
+        let mut released = Vec::new();
+        let started = hand_over(
+            running,
+            &curves,
+            |curve| match curve.channel {
+                4 => Err(io::Error::other("no such output")),
+                _ => Ok("new"),
+            },
+            |controller, _| released.push(controller),
+        );
+        let started: Vec<_> = started.into_iter().map(Result::ok).collect();
+        assert_eq!(started, [Some("new"), None, Some("new")]);
+        assert_eq!(
+            released,
+            ["old 3", "old 4"],
+            "left out, and without a new controller; 2 passed straight on"
+        );
+    }
 
     fn failure() -> io::Result<()> {
         Err(io::Error::other("write failed"))
