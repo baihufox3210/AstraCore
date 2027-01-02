@@ -23,7 +23,8 @@ pub struct Daemon {
     pub config: ServiceConfig,
     pub policy: Policy,
     pub client_gid: Option<u32>,
-    /// Serializes all lighting hardware access.
+    /// Serializes lighting requests, from reading the recorded state to recording the result.
+    /// Taken before `state`, never while holding it.
     pub(crate) hardware: Mutex<()>,
     pub(crate) state: Mutex<State>,
     pub(crate) restore: Mutex<Vec<RestoreEntry>>,

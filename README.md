@@ -526,7 +526,8 @@ later `lighting calibrate` applies on the next restore. The configuration must
 be a regular file owned by the requesting user, so the root daemon never reads
 files on another user's behalf. `--direct` writes hardware without the daemon,
 and that write is not recorded. At boot, targets that are not ready are retried
-every 10 seconds for 10 minutes. The screen needs this, because its
+every 10 seconds for 10 minutes, and so is a Sync configuration that cannot be read yet
+(shown as target `all` by `daemon status`). The screen needs this, because its
 lianli-daemon socket appears only after login. `astra daemon status` shows
 progress, and `astra daemon restore` reapplies the recorded lighting now.
 

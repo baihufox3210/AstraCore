@@ -257,7 +257,7 @@ fn dispatch(daemon: &Arc<Daemon>, caller: &Caller, request: Request) -> Response
             source,
             execute,
         )),
-        Request::RestoreLighting => Response::from_result(Ok(daemon.restore_now())),
+        Request::RestoreLighting => Response::from_result(daemon.restore_now()),
         Request::GetProfiles => Response::from_result(Ok(daemon.profiles())),
         Request::SetProfile {
             mode,
